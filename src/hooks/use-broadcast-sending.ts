@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
 import {
@@ -10,7 +10,19 @@ import {
 import {
   resolveAudienceContacts,
   type AudienceConfig,
+  type CsvAudienceRow,
 } from '@/lib/broadcast-audience';
+import {
+  resolveRecipientSend,
+  type BroadcastTemplateMappingConfig,
+} from '@/lib/broadcast-personalize';
+import {
+  ConsecutiveFailureTracker,
+  DEFAULT_SAFE_SEND_CONFIG,
+  getRandomSendDelayMs,
+  type SafeSendConfig,
+} from '@/lib/broadcast-safety';
+import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder';
 import { normalizeKey } from '@/lib/contacts/dedupe';
 import { fetchAllInChunks, fetchAllPages } from '@/lib/supabase/paged-query';
 import { BroadcastRecipient, Contact, MessageTemplate } from '@/types';
@@ -39,6 +51,9 @@ interface BroadcastPayload {
   template: MessageTemplate;
   audience: AudienceConfig;
   variables: Record<string, VariableMapping>;
+  mappingConfig?: BroadcastTemplateMappingConfig;
+  customMessageTemplate?: string;
+  safeSend?: SafeSendConfig;
   /**
    * Media URL for an IMAGE/VIDEO/DOCUMENT header. Required at send
    * time for media-header templates — Meta rejects the send without
@@ -48,24 +63,40 @@ interface BroadcastPayload {
   headerMediaUrl?: string;
 }
 
-interface UseBroadcastSendingReturn {
-  createAndSendBroadcast: (payload: BroadcastPayload) => Promise<string>;
-  isProcessing: boolean;
-  progress: number;
+export interface SafeSendLiveStatus {
+  sent: number;
+  failed: number;
+  queued: number;
+  waitingSeconds: number;
+  consecutiveFailures: number;
+  dailyRemaining: number | null;
+  stoppedReason: string | null;
 }
 
-/**
- * Meta rate-limit buffer. 10 per batch + 1 s pause matches the spec
- * and keeps us comfortably under Meta's per-phone-number messaging
- * rate so a large broadcast never trips the upstream limiter.
- *
- * Note this shape when touching `RATE_LIMITS.broadcast`: a campaign is
- * many calls to `/api/whatsapp/broadcast`, not one. A 1 000-recipient
- * send is ~100 calls over several minutes, and a bucket sized for
- * "one call per campaign" throttles most of it away (issue #472).
- */
-const SEND_BATCH_SIZE = 10;
-const SEND_BATCH_DELAY_MS = 1000;
+export interface TestSendPayload {
+  phone: string;
+  template: MessageTemplate;
+  audience: AudienceConfig;
+  mappingConfig: BroadcastTemplateMappingConfig;
+  customMessageTemplate?: string;
+}
+
+export interface TestSendResult {
+  success: boolean;
+  messageId?: string;
+  sentMode?: 'template' | 'text';
+  error?: string;
+  errorCode?: number | null;
+}
+
+interface UseBroadcastSendingReturn {
+  createAndSendBroadcast: (payload: BroadcastPayload) => Promise<string>;
+  sendTestMessage: (payload: TestSendPayload) => Promise<TestSendResult>;
+  cancelSending: () => void;
+  isProcessing: boolean;
+  progress: number;
+  safeStatus: SafeSendLiveStatus | null;
+}
 
 /** `broadcast_recipients` inserts are independent of the send rate. */
 export const INSERT_BATCH_SIZE = 200;
@@ -74,8 +105,22 @@ export interface RecipientInsertRow {
   account_id?: string;
   broadcast_id: string;
   contact_id: string;
-  status: 'pending';
+  status: 'pending' | 'queued' | 'failed';
   template_params: string[];
+  error_message?: string | null;
+  final_phone?: string | null;
+  final_message?: string | null;
+  source_row?: Record<string, string> | null;
+  message_params?: SendTimeParams | null;
+}
+
+export interface RecipientMetadata {
+  status?: 'pending' | 'queued' | 'failed';
+  errorMessage?: string | null;
+  finalPhone?: string | null;
+  finalMessage?: string | null;
+  sourceRow?: Record<string, string> | null;
+  messageParams?: SendTimeParams | null;
 }
 
 /**
@@ -98,15 +143,27 @@ export function buildRecipientInsertRows(args: {
   broadcastId: string;
   contacts: Contact[];
   paramsByContact: Map<string, string[]>;
+  metadataByContact?: Map<string, RecipientMetadata>;
 }): RecipientInsertRow[] {
   const uniqueContacts = dedupeContactsForBroadcast(args.contacts);
-  return uniqueContacts.map((contact) => ({
-    account_id: args.accountId,
-    broadcast_id: args.broadcastId,
-    contact_id: contact.id,
-    status: 'pending' as const,
-    template_params: args.paramsByContact.get(contact.id) ?? [],
-  }));
+  return uniqueContacts.map((contact) => {
+    const meta = args.metadataByContact?.get(contact.id);
+    const base: RecipientInsertRow = {
+      account_id: args.accountId,
+      broadcast_id: args.broadcastId,
+      contact_id: contact.id,
+      status: meta?.status ?? ('pending' as const),
+      template_params: args.paramsByContact.get(contact.id) ?? [],
+    };
+    if (meta) {
+      if (meta.errorMessage !== undefined) base.error_message = meta.errorMessage;
+      if (meta.finalPhone !== undefined) base.final_phone = meta.finalPhone;
+      if (meta.finalMessage !== undefined) base.final_message = meta.finalMessage;
+      if (meta.sourceRow !== undefined) base.source_row = meta.sourceRow;
+      if (meta.messageParams !== undefined) base.message_params = meta.messageParams;
+    }
+    return base;
+  });
 }
 
 export function isMissingAccountIdSchemaError(
@@ -125,12 +182,9 @@ export function isMissingAccountIdSchemaError(
 }
 
 function stripAccountId(row: RecipientInsertRow): Omit<RecipientInsertRow, 'account_id'> {
-  return {
-    broadcast_id: row.broadcast_id,
-    contact_id: row.contact_id,
-    status: row.status,
-    template_params: row.template_params,
-  };
+  const { account_id: _omitted, ...rest } = row;
+  void _omitted;
+  return rest;
 }
 
 /**
@@ -187,7 +241,9 @@ interface BroadcastApiResult {
   phone: string;
   status: 'sent' | 'failed';
   whatsapp_message_id?: string;
+  sent_mode?: 'template' | 'text';
   error?: string;
+  error_code?: number | null;
 }
 
 /** contactId → (customFieldId → value). */
@@ -265,6 +321,12 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
   const { accountId } = useAuth();
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [safeStatus, setSafeStatus] = useState<SafeSendLiveStatus | null>(null);
+  const cancelledRef = useRef(false);
+
+  function cancelSending() {
+    cancelledRef.current = true;
+  }
 
   async function resolveAudience(audience: AudienceConfig): Promise<Contact[]> {
     const supabase = createClient();
@@ -381,8 +443,11 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
   async function createAndSendBroadcast(payload: BroadcastPayload): Promise<string> {
     setIsProcessing(true);
     setProgress(0);
+    setSafeStatus(null);
+    cancelledRef.current = false;
 
     const supabase = createClient();
+    const safeConfig = payload.safeSend ?? DEFAULT_SAFE_SEND_CONFIG;
 
     try {
       // ── Step 0: Resolve current user ──────────────────────────────
@@ -448,33 +513,109 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       }
 
       // ── Step 3: Insert recipient rows ─────────────────────────────
-      // Custom values are fetched BEFORE the insert so each row can
-      // carry its resolved template params. Those params are what makes
-      // the campaign resumable server-side (issue #472): the send loop
-      // below runs in this browser tab, and if the tab goes away the
-      // only record of what {{1}} should be for each contact is this
-      // column. Resolving once here also means the resume sends exactly
-      // what this pass would have.
+      // Custom values, spreadsheet variables, and safe daily-limit
+      // queueing are resolved BEFORE inserting so every row carries
+      // full metadata (`final_phone`, `final_message`, `source_row`,
+      // `message_params`) for resumability and full CSV export.
       setProgress(20);
       const customValueIndex = await fetchCustomValueIndex(
         supabase,
         contacts.map((c) => c.id),
       );
-      const paramsByContact = new Map(
-        contacts.map((contact) => [
-          contact.id,
-          resolveVariables(
+
+      // Compute remaining daily send quota (UTC midnight or local day start)
+      const dayStart = new Date();
+      dayStart.setHours(0, 0, 0, 0);
+      const { count: sentTodayCount } = await supabase
+        .from('broadcast_recipients')
+        .select('id', { count: 'exact', head: true })
+        .eq('account_id', accountId)
+        .gte('sent_at', dayStart.toISOString());
+      const dailyRemaining = Math.max(
+        0,
+        safeConfig.dailyLimit - (sentTodayCount ?? 0),
+      );
+
+      const csvByPhone = new Map<string, CsvAudienceRow>();
+      for (const row of payload.audience.csvContacts ?? []) {
+        const key = normalizeKey(row.phone);
+        if (key && !csvByPhone.has(key)) csvByPhone.set(key, row);
+      }
+
+      const paramsByContact = new Map<string, string[]>();
+      const metadataByContact = new Map<string, RecipientMetadata>();
+      const freeTextByContact = new Map<string, string>();
+
+      let queuedQuotaIdx = 0;
+      let preQueuedCount = 0;
+
+      for (const contact of contacts) {
+        const phoneKey = normalizeKey(contact.phone ?? '');
+        const csvRow = phoneKey ? csvByPhone.get(phoneKey) : undefined;
+
+        if (payload.mappingConfig) {
+          const mergedRow: CsvAudienceRow = {
+            ...(csvRow ?? { phone: contact.phone ?? '' }),
+            phone: contact.phone ?? csvRow?.phone ?? '',
+            name: csvRow?.name || contact.name || contact.company || 'there',
+            company: csvRow?.company || contact.company,
+          };
+          const resolved = resolveRecipientSend(
+            payload.template,
+            mergedRow,
+            payload.customMessageTemplate ?? '',
+            payload.mappingConfig,
+          );
+          paramsByContact.set(contact.id, resolved.bodyParams);
+          if (resolved.freeTextMessage) {
+            freeTextByContact.set(contact.id, resolved.freeTextMessage);
+          }
+
+          if (resolved.skipReason) {
+            metadataByContact.set(contact.id, {
+              status: 'failed',
+              errorMessage: resolved.skipReason,
+              finalPhone: contact.phone ?? '',
+              finalMessage: resolved.finalMessage,
+              sourceRow: csvRow?.rawRow ?? null,
+              messageParams: null,
+            });
+          } else {
+            const withinDailyQuota = queuedQuotaIdx < dailyRemaining;
+            queuedQuotaIdx++;
+            if (!withinDailyQuota) preQueuedCount++;
+            metadataByContact.set(contact.id, {
+              status: withinDailyQuota ? 'pending' : 'queued',
+              finalPhone: contact.phone ?? '',
+              finalMessage: resolved.finalMessage,
+              sourceRow: csvRow?.rawRow ?? null,
+              messageParams: resolved.messageParams,
+            });
+          }
+        } else {
+          const bodyParams = resolveVariables(
             payload.variables,
             contact,
             customValueIndex.get(contact.id),
-          ),
-        ]),
-      );
+          );
+          paramsByContact.set(contact.id, bodyParams);
+          const withinDailyQuota = queuedQuotaIdx < dailyRemaining;
+          queuedQuotaIdx++;
+          if (!withinDailyQuota) preQueuedCount++;
+          metadataByContact.set(contact.id, {
+            status: withinDailyQuota ? 'pending' : 'queued',
+            finalPhone: contact.phone ?? '',
+            sourceRow: csvRow?.rawRow ?? null,
+          });
+        }
+      }
+
       const recipientRows = buildRecipientInsertRows({
         accountId: broadcast.account_id,
         broadcastId: broadcast.id,
         contacts,
         paramsByContact,
+        metadataByContact,
       });
 
       await insertRecipientBatches({
@@ -502,49 +643,95 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         throw new Error(t('fetchRecipientsFailed'));
       }
 
-      let failedCount = 0;
-      const totalRecipients = recipients.length;
+      let failedCount = recipients.filter((r) => r.status === 'failed').length;
+      let sentCount = 0;
+      let queuedCount = preQueuedCount;
+      const sendableQueue = recipients.filter((r) => r.status === 'pending');
 
-      // Media-header templates (image/video/document) require a media
-      // URL on every send. Collected in the personalize step and applied
-      // to all recipients; falls back to the template's stored URL on the
-      // server when omitted.
       const headerType = payload.template.header_type;
       const isMediaHeader =
         headerType === 'image' ||
         headerType === 'video' ||
         headerType === 'document';
       const headerMediaUrl = payload.headerMediaUrl?.trim();
-      const messageParams =
+      const legacyHeaderParams =
         isMediaHeader && headerMediaUrl ? { headerMediaUrl } : undefined;
 
-      for (let i = 0; i < recipients.length; i += SEND_BATCH_SIZE) {
-        const batch = recipients.slice(i, i + SEND_BATCH_SIZE);
+      const failureTracker = new ConsecutiveFailureTracker(
+        safeConfig.stopAfterConsecutiveFailures,
+      );
+      let stoppedReason: string | null =
+        sendableQueue.length === 0 && queuedCount > 0
+          ? `Daily send limit (${safeConfig.dailyLimit}) reached — remaining ${queuedCount} recipient(s) queued safely.`
+          : null;
 
-        const apiRecipients = batch
-          .filter((r) => r.contact?.phone)
-          .map((r) => ({
-            contactId: r.contact_id,
-            phone: r.contact!.phone as string,
-            // Read back off the row rather than re-resolved, so this
-            // pass and any later resume send identical params.
-            params: Array.isArray(r.template_params) ? r.template_params : [],
-            ...(messageParams ? { messageParams } : {}),
-          }));
+      setSafeStatus({
+        sent: sentCount,
+        failed: failedCount,
+        queued: queuedCount,
+        waitingSeconds: 0,
+        consecutiveFailures: 0,
+        dailyRemaining,
+        stoppedReason,
+      });
 
-        if (apiRecipients.length === 0) continue;
+      for (let i = 0; i < sendableQueue.length; i++) {
+        if (cancelledRef.current) {
+          const restIds = sendableQueue.slice(i).map((r) => r.id);
+          if (restIds.length > 0) {
+            await supabase
+              .from('broadcast_recipients')
+              .update({ status: 'queued' })
+              .in('id', restIds);
+            queuedCount += restIds.length;
+          }
+          stoppedReason = 'Paused by operator';
+          break;
+        }
+
+        const recipient = sendableQueue[i];
+        const phone = recipient.final_phone || recipient.contact?.phone;
+        if (!phone) {
+          failedCount++;
+          await supabase
+            .from('broadcast_recipients')
+            .update({
+              status: 'failed',
+              error_message: t('noPhoneOnContact'),
+            })
+            .eq('id', recipient.id);
+          continue;
+        }
+
+        const rowMessageParams =
+          (recipient.message_params as SendTimeParams | null | undefined) ??
+          legacyHeaderParams;
+        const rowFreeText = recipient.contact_id
+          ? freeTextByContact.get(recipient.contact_id)
+          : undefined;
+
+        let apiResult: BroadcastApiResult | undefined;
+        let requestErr: string | null = null;
 
         try {
-          // Send the batch, waiting out a 429 rather than writing the
-          // whole batch off as failed. Only 429 is replayed — see
-          // batchRetryDelayMs for why nothing else can be.
           let data: { error?: string; results?: BroadcastApiResult[] } = {};
           for (let attempt = 1; ; attempt++) {
             const res = await fetch('/api/whatsapp/broadcast', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                recipients: apiRecipients,
+                mode: rowFreeText ? 'auto_session' : 'template',
+                recipients: [
+                  {
+                    contactId: recipient.contact_id,
+                    phone,
+                    params: Array.isArray(recipient.template_params)
+                      ? recipient.template_params
+                      : [],
+                    ...(rowMessageParams ? { messageParams: rowMessageParams } : {}),
+                    ...(rowFreeText ? { freeTextMessage: rowFreeText } : {}),
+                  },
+                ],
                 template_name: payload.template.name,
                 template_language: payload.template.language ?? 'en_US',
               }),
@@ -563,75 +750,111 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             await sleep(retryIn);
           }
 
-          const resultsByPhone = new Map<string, BroadcastApiResult>();
-          for (const r of (data.results ?? []) as BroadcastApiResult[]) {
-            resultsByPhone.set(r.phone, r);
-          }
-
-          for (const recipient of batch) {
-            const phone = recipient.contact?.phone;
-            const result = phone ? resultsByPhone.get(phone) : undefined;
-
-            if (!result) {
-              failedCount++;
-              await supabase
-                .from('broadcast_recipients')
-                .update({
-                  status: 'failed',
-                  error_message: t('noPhoneOnContact'),
-                })
-                .eq('id', recipient.id);
-              continue;
-            }
-
-            if (result.status === 'sent') {
-              await supabase
-                .from('broadcast_recipients')
-                .update({
-                  status: 'sent',
-                  sent_at: new Date().toISOString(),
-                  whatsapp_message_id: result.whatsapp_message_id ?? null,
-                  error_message: null,
-                })
-                .eq('id', recipient.id);
-            } else {
-              failedCount++;
-              await supabase
-                .from('broadcast_recipients')
-                .update({
-                  status: 'failed',
-                  error_message: result.error ?? t('unknownError'),
-                })
-                .eq('id', recipient.id);
-            }
-          }
+          apiResult = data.results?.[0];
         } catch (err) {
-          for (const recipient of batch) {
-            failedCount++;
-            await supabase
-              .from('broadcast_recipients')
-              .update({
-                status: 'failed',
-                error_message: err instanceof Error ? err.message : t('unknownError'),
-              })
-              .eq('id', recipient.id);
+          requestErr = err instanceof Error ? err.message : t('unknownError');
+        }
+
+        if (apiResult?.status === 'sent') {
+          sentCount++;
+          failureTracker.recordSuccess();
+          await supabase
+            .from('broadcast_recipients')
+            .update({
+              status: 'sent',
+              sent_at: new Date().toISOString(),
+              whatsapp_message_id: apiResult.whatsapp_message_id ?? null,
+              error_message: null,
+              error_code: null,
+            })
+            .eq('id', recipient.id);
+        } else {
+          failedCount++;
+          const errMsg =
+            apiResult?.error ?? requestErr ?? t('unknownError');
+          const errCode = apiResult?.error_code ?? null;
+          await supabase
+            .from('broadcast_recipients')
+            .update({
+              status: 'failed',
+              error_message: errMsg,
+              error_code: errCode,
+            })
+            .eq('id', recipient.id);
+
+          const breaker = failureTracker.recordFailure(errMsg);
+          if (breaker.shouldStop) {
+            const restIds = sendableQueue.slice(i + 1).map((r) => r.id);
+            if (restIds.length > 0) {
+              await supabase
+                .from('broadcast_recipients')
+                .update({ status: 'queued' })
+                .in('id', restIds);
+              queuedCount += restIds.length;
+            }
+            stoppedReason = `Stopped automatically after ${breaker.consecutiveFailures} consecutive failure(s): ${breaker.lastError}`;
+            setSafeStatus({
+              sent: sentCount,
+              failed: failedCount,
+              queued: queuedCount,
+              waitingSeconds: 0,
+              consecutiveFailures: breaker.consecutiveFailures,
+              dailyRemaining: Math.max(0, dailyRemaining - sentCount),
+              stoppedReason,
+            });
+            break;
           }
         }
 
+        const processedSoFar = i + 1;
         const progressPct =
-          30 + Math.round(((i + batch.length) / totalRecipients) * 60);
+          30 +
+          Math.round(
+            (processedSoFar / Math.max(1, sendableQueue.length)) * 60,
+          );
         setProgress(progressPct);
 
-        if (i + SEND_BATCH_SIZE < recipients.length) {
-          await sleep(SEND_BATCH_DELAY_MS);
+        setSafeStatus({
+          sent: sentCount,
+          failed: failedCount,
+          queued: queuedCount,
+          waitingSeconds: 0,
+          consecutiveFailures: failureTracker.consecutiveFailures,
+          dailyRemaining: Math.max(0, dailyRemaining - sentCount),
+          stoppedReason,
+        });
+
+        // Random 20-40s delay between sends when another recipient follows
+        if (i + 1 < sendableQueue.length && !cancelledRef.current) {
+          const delayMs = getRandomSendDelayMs(
+            safeConfig.minDelaySeconds,
+            safeConfig.maxDelaySeconds,
+          );
+          let remainingSec = Math.ceil(delayMs / 1000);
+          while (remainingSec > 0 && !cancelledRef.current) {
+            setSafeStatus({
+              sent: sentCount,
+              failed: failedCount,
+              queued: queuedCount,
+              waitingSeconds: remainingSec,
+              consecutiveFailures: failureTracker.consecutiveFailures,
+              dailyRemaining: Math.max(0, dailyRemaining - sentCount),
+              stoppedReason,
+            });
+            await sleep(1000);
+            remainingSec--;
+          }
         }
       }
 
       // ── Step 5: Finalize status ───────────────────────────────────
-      // Aggregate counts are maintained by the DB trigger (migration
-      // 003); we only flip the final status here.
       setProgress(95);
-      const finalStatus = failedCount === totalRecipients ? 'failed' : 'sent';
+      const finalStatus =
+        queuedCount > 0 && sentCount === 0 && failedCount === 0
+          ? 'scheduled'
+          : failedCount === recipients.length && recipients.length > 0
+            ? 'failed'
+            : 'sent';
       await supabase
         .from('broadcasts')
         .update({ status: finalStatus })
@@ -644,5 +867,80 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
     }
   }
 
-  return { createAndSendBroadcast, isProcessing, progress };
+  async function sendTestMessage(
+    payload: TestSendPayload,
+  ): Promise<TestSendResult> {
+    const sampleRow: CsvAudienceRow =
+      payload.audience.type === 'csv' && payload.audience.csvContacts?.length
+        ? { ...payload.audience.csvContacts[0], phone: payload.phone }
+        : {
+            phone: payload.phone,
+            name: 'Test Lead',
+            company: 'OPSIYS',
+          };
+
+    const resolved = resolveRecipientSend(
+      payload.template,
+      sampleRow,
+      payload.customMessageTemplate ?? '',
+      payload.mappingConfig,
+    );
+
+    if (resolved.skipReason) {
+      return { success: false, error: resolved.skipReason };
+    }
+
+    try {
+      const res = await fetch('/api/whatsapp/broadcast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'template',
+          recipients: [
+            {
+              phone: payload.phone,
+              params: resolved.bodyParams,
+              messageParams: resolved.messageParams,
+            },
+          ],
+          template_name: payload.template.name,
+          template_language: payload.template.language ?? 'en_US',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        return {
+          success: false,
+          error: json?.error ?? `HTTP ${res.status}`,
+        };
+      }
+      const first = json?.results?.[0] as BroadcastApiResult | undefined;
+      if (!first || first.status !== 'sent') {
+        return {
+          success: false,
+          error: first?.error ?? 'Test send failed',
+          errorCode: first?.error_code ?? null,
+        };
+      }
+      return {
+        success: true,
+        messageId: first.whatsapp_message_id,
+        sentMode: first.sent_mode ?? 'template',
+      };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : 'Test send failed',
+      };
+    }
+  }
+
+  return {
+    createAndSendBroadcast,
+    sendTestMessage,
+    cancelSending,
+    isProcessing,
+    progress,
+    safeStatus,
+  };
 }

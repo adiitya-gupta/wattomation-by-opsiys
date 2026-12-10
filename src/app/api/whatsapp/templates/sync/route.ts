@@ -130,7 +130,7 @@ function extractSampleValues(
   return sv
 }
 
-export async function POST() {
+export async function POST(request?: Request) {
   try {
     // Syncing rewrites the account-wide template catalog, which is
     // settings-class data: `canEditSettings` and the message_templates
@@ -169,10 +169,16 @@ export async function POST() {
 
     const accessToken = decrypt(config.access_token)
 
+    // Optional status filter (e.g. ?status=APPROVED from Bulk Sender wizard)
+    const statusParam = request?.url
+      ? new URL(request.url).searchParams.get('status')?.toUpperCase()
+      : null
+    const statusQuery = statusParam === 'APPROVED' ? '&status=APPROVED' : ''
+
     const metaTemplates: MetaTemplate[] = []
     let nextUrl:
       | string
-      | null = `${META_API_BASE}/${config.waba_id}/message_templates?limit=100&fields=id,name,language,status,category,components,quality_score`
+      | null = `${META_API_BASE}/${config.waba_id}/message_templates?limit=100${statusQuery}&fields=id,name,language,status,category,components,quality_score`
     const PAGE_CAP = 20
     let pageCount = 0
 

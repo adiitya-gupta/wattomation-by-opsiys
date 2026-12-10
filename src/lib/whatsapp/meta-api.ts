@@ -870,11 +870,18 @@ export async function sendTemplateMessage(
       templatePayload.components = components
     }
   } else if (params && params.length > 0) {
-    // Legacy body-only path — no template row available.
+    // Legacy body-only path — no template row available. Never allow blank params (#131008).
+    const cleanParams = params.map((p, idx) => {
+      const text = String(p ?? '').trim()
+      if (!text) {
+        throw new Error(`Template body variable {{${idx + 1}}} cannot be empty (Meta #131008)`)
+      }
+      return text
+    })
     templatePayload.components = [
       {
         type: 'body',
-        parameters: params.map((p) => ({ type: 'text', text: String(p) })),
+        parameters: cleanParams.map((text) => ({ type: 'text', text })),
       },
     ]
   }

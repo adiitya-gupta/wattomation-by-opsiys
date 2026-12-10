@@ -728,6 +728,7 @@
       "sent": "전송됨",
       "failed": "실패",
       "pending": "대기 중",
+      "queued": "대기열",
       "delivered": "전달됨",
       "read": "읽음",
       "replied": "응답함",

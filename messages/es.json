@@ -728,6 +728,7 @@
       "sent": "Enviada",
       "failed": "Fallida",
       "pending": "Pendiente",
+      "queued": "En cola",
       "delivered": "Entregado",
       "read": "Leído",
       "replied": "Respondido",

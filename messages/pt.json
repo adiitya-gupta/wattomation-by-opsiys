@@ -728,6 +728,7 @@
       "sent": "Enviado",
       "failed": "Falhou",
       "pending": "Pendente",
+      "queued": "Na fila",
       "delivered": "Entregue",
       "read": "Lida",
       "replied": "Respondida",

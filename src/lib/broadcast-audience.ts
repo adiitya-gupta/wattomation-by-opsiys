@@ -16,6 +16,12 @@ export type AudienceType = 'all' | 'tags' | 'custom_field' | 'csv';
 export interface CsvAudienceRow {
   phone: string;
   name?: string;
+  company?: string;
+  message?: string;
+  /** All normalized spreadsheet columns available as `{column_name}` variables. */
+  variables?: Record<string, string>;
+  /** Exact original header -> cell map for results CSV export. */
+  rawRow?: Record<string, string>;
 }
 
 export interface AudienceConfig {

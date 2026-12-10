@@ -19,6 +19,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { sendTemplateMessage } from '@/lib/whatsapp/meta-api';
+import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import {
   parseInternationalPhone,
@@ -60,6 +61,7 @@ interface PlannedRecipient {
   recipientRowId: string;
   phone: string;
   params: string[];
+  messageParams?: SendTimeParams | null;
 }
 
 export interface BroadcastPlan {
@@ -306,6 +308,7 @@ export async function deliverBroadcast(
     let sentMessageId: string | null = null;
     let workingPhone: string | null = null;
     let lastError: string | null = null;
+    let lastErrorCode: number | null = null;
 
     for (const variant of variants) {
       try {
@@ -316,15 +319,21 @@ export async function deliverBroadcast(
           templateName: plan.templateName,
           language: plan.templateLanguage,
           template: plan.templateRow ?? undefined,
+          messageParams: recipient.messageParams ?? undefined,
           params: recipient.params,
         });
         sentMessageId = result.messageId;
         workingPhone = variant;
         lastError = null;
+        lastErrorCode = null;
         break;
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Unknown error';
         lastError = message;
+        lastErrorCode =
+          error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'number'
+            ? (error as { code: number }).code
+            : null;
         // Only a "recipient not allowed" error is worth another variant.
         if (!isRecipientNotAllowedError(message)) break;
       }
@@ -339,6 +348,7 @@ export async function deliverBroadcast(
             workingPhone,
             whatsappMessageId: sentMessageId,
             params: recipient.params,
+            messageParams: recipient.messageParams ?? undefined,
           })
         );
       }
@@ -349,6 +359,7 @@ export async function deliverBroadcast(
           sent_at: new Date().toISOString(),
           whatsapp_message_id: sentMessageId,
           error_message: null,
+          error_code: null,
         })
         .eq('id', recipient.recipientRowId);
     } else {
@@ -357,6 +368,7 @@ export async function deliverBroadcast(
         .update({
           status: 'failed',
           error_message: lastError || 'Unknown error',
+          error_code: lastErrorCode,
         })
         .eq('id', recipient.recipientRowId);
     }
@@ -397,7 +409,7 @@ export async function finalizeBroadcastStatus(
 
   // Still work outstanding (a capped resume pass) — leave it 'sending'
   // so the UI keeps offering Resume.
-  if ((await countWhere('pending')) > 0) return;
+  if ((await countWhere('pending')) + (await countWhere('queued')) > 0) return;
 
   const failed = await countWhere('failed');
   const { count: total } = await db

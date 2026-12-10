@@ -728,6 +728,7 @@
       "sent": "Sent",
       "failed": "Failed",
       "pending": "Pending",
+      "queued": "Queued",
       "delivered": "Delivered",
       "read": "Read",
       "replied": "Replied",

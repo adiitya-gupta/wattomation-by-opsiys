@@ -130,7 +130,8 @@ function buildBodyComponent(
   template: MessageTemplate,
   params: SendTimeParams,
 ): MetaSendComponent | null {
-  const varCount = extractVariableIndices(template.body_text).length;
+  const indices = extractVariableIndices(template.body_text);
+  const varCount = indices.length;
   const body = params.body ?? [];
   if (varCount === 0 && body.length === 0) return null;
   if (body.length < varCount) {
@@ -140,10 +141,19 @@ function buildBodyComponent(
   }
   // Trim to the variable count — extra values are dropped silently so
   // a legacy caller that passes too many doesn't error out.
-  const values = body.slice(0, varCount);
+  // Never emit an empty parameter — Meta rejects blank text params with #131008.
+  const values = body.slice(0, varCount).map((raw, i) => {
+    const text = String(raw ?? '').trim();
+    if (!text) {
+      throw new Error(
+        `Body variable {{${indices[i] ?? i + 1}}} cannot be empty (Meta #131008).`,
+      );
+    }
+    return text;
+  });
   return {
     type: 'body',
-    parameters: values.map((text) => ({ type: 'text', text: String(text) })),
+    parameters: values.map((text) => ({ type: 'text', text })),
   };
 }
 

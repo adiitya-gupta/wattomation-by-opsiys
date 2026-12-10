@@ -1,6 +1,9 @@
 import { NextResponse } from 'next/server'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
-import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
+import {
+  sendTemplateMessage,
+  sendTextMessage,
+} from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder'
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body'
@@ -24,7 +27,9 @@ interface BroadcastResult {
   phone: string
   status: 'sent' | 'failed'
   whatsapp_message_id?: string
+  sent_mode?: 'template' | 'text'
   error?: string
+  error_code?: number | null
 }
 
 /**
@@ -63,6 +68,12 @@ interface NewRecipient {
    * sendTemplateMessage for the merge rules.
    */
   messageParams?: SendTimeParams
+  /** Personalized message used when the contact is inside an open 24h window. */
+  freeTextMessage?: string
+  /** Optional rendered message string for results/audit. */
+  finalMessage?: string
+  /** Optional recipient row id when called for an existing broadcast recipient. */
+  recipientRowId?: string
 }
 
 export async function POST(request: Request) {
@@ -89,7 +100,9 @@ export async function POST(request: Request) {
       template_name,
       template_language,
       template_params,
+      mode,
     } = body
+    const autoSessionMode = mode === 'auto_session'
 
     // Normalize to a list of {phone, params} regardless of shape.
     let recipients: NewRecipient[]
@@ -172,6 +185,36 @@ export async function POST(request: Request) {
       templateRow,
     })
     await messageTracker.preloadContacts(recipients.map((r) => r.contactId))
+
+    // When `mode: 'auto_session'` is active and a recipient carries a
+    // personalized free-text message, check which contacts currently have an
+    // open 24-hour customer care session (last inbound customer message within 24h).
+    const openSessionContactIds = new Set<string>()
+    const hasFreeTextCandidates =
+      autoSessionMode && recipients.some((r) => Boolean(r.freeTextMessage?.trim()))
+    if (hasFreeTextCandidates) {
+      const candidateIds = Array.from(
+        new Set(
+          recipients
+            .map((r) => r.contactId)
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+        ),
+      )
+      if (candidateIds.length > 0) {
+        const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        const { data: openConvs } = await supabase
+          .from('conversations')
+          .select('id, contact_id, messages!inner(created_at, sender_type)')
+          .eq('account_id', accountId)
+          .in('contact_id', candidateIds)
+          .eq('messages.sender_type', 'customer')
+          .gte('messages.created_at', cutoffIso)
+        for (const c of (openConvs ?? []) as Array<{ contact_id: string }>) {
+          if (c.contact_id) openSessionContactIds.add(c.contact_id)
+        }
+      }
+    }
+
     const persistTasks: Promise<boolean>[] = []
 
     for (const recipient of recipients) {
@@ -187,32 +230,52 @@ export async function POST(request: Request) {
         continue
       }
 
+      const canUseFreeText =
+        autoSessionMode &&
+        Boolean(recipient.freeTextMessage?.trim()) &&
+        Boolean(recipient.contactId && openSessionContactIds.has(recipient.contactId))
+
       // Retry with phone variants on "not in allowed list" so numbers
       // that differ only in a trunk-prefix 0 still reach recipients.
       const variants = phoneVariants(sanitized)
       let sentMessageId: string | null = null
       let workingPhone: string | null = null
       let lastError: string | null = null
+      let lastErrorCode: number | null = null
+      let usedFreeText = false
 
       for (const variant of variants) {
         try {
-          const result = await sendTemplateMessage({
-            phoneNumberId: config.phone_number_id,
-            accessToken,
-            to: variant,
-            templateName: template_name,
-            language: resolvedTemplate.language,
-            template: templateRow ?? undefined,
-            messageParams: recipient.messageParams,
-            params: recipient.params ?? [],
-          })
+          const result = canUseFreeText
+            ? await sendTextMessage({
+                phoneNumberId: config.phone_number_id,
+                accessToken,
+                to: variant,
+                text: recipient.freeTextMessage!.trim(),
+              })
+            : await sendTemplateMessage({
+                phoneNumberId: config.phone_number_id,
+                accessToken,
+                to: variant,
+                templateName: template_name,
+                language: resolvedTemplate.language,
+                template: templateRow ?? undefined,
+                messageParams: recipient.messageParams,
+                params: recipient.params ?? [],
+              })
           sentMessageId = result.messageId
           workingPhone = variant
           lastError = null
+          lastErrorCode = null
+          usedFreeText = canUseFreeText
           break
         } catch (error) {
           const errorMessage =
             error instanceof Error ? error.message : t('common.unknownError')
+          lastErrorCode =
+            error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'number'
+              ? (error as { code: number }).code
+              : null
           if (!isRecipientNotAllowedError(errorMessage)) {
             lastError = errorMessage
             break
@@ -231,12 +294,15 @@ export async function POST(request: Request) {
             whatsappMessageId: sentMessageId,
             params: recipient.params,
             messageParams: recipient.messageParams,
+            isFreeText: usedFreeText,
+            textOverride: usedFreeText ? recipient.freeTextMessage : undefined,
           })
         )
         results.push({
           phone: recipient.phone,
           status: 'sent',
           whatsapp_message_id: sentMessageId,
+          sent_mode: usedFreeText ? 'text' : 'template',
         })
         sentCount++
       } else {
@@ -248,6 +314,7 @@ export async function POST(request: Request) {
           phone: recipient.phone,
           status: 'failed',
           error: lastError || t('common.unknownError'),
+          error_code: lastErrorCode,
         })
         failedCount++
       }

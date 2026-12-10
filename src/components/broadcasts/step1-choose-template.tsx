@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { MessageTemplate } from '@/types';
 import { Button } from '@/components/ui/button';
-import { Loader2, FileText, ArrowRight } from 'lucide-react';
+import { Loader2, FileText, ArrowRight, RefreshCw } from 'lucide-react';
+import { toast } from 'sonner';
 import { useTranslations } from 'next-intl';
 
 const categoryColors: Record<string, string> = {
@@ -24,32 +25,55 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
   const t = useTranslations('Broadcasts.wizard');
   const [templates, setTemplates] = useState<MessageTemplate[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    async function fetchTemplates() {
-      try {
-        const supabase = createClient();
-        // Only APPROVED templates can be sent via Meta — anything else
-        // would 400 at broadcast time. Hide them rather than letting
-        // the user pick a template that will fail.
-        const { data, error: fetchError } = await supabase
-          .from('message_templates')
-          .select('*')
-          .eq('status', 'APPROVED')
-          .order('created_at', { ascending: false });
+  const fetchTemplates = useCallback(async () => {
+    try {
+      const supabase = createClient();
+      // Only APPROVED templates can be sent via Meta — anything else
+      // would 400 at broadcast time. Hide them rather than letting
+      // the user pick a template that will fail.
+      const { data, error: fetchError } = await supabase
+        .from('message_templates')
+        .select('*')
+        .eq('status', 'APPROVED')
+        .order('created_at', { ascending: false });
 
-        if (fetchError) throw fetchError;
-        setTemplates(data ?? []);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : t('chooseTemplate.errorLoad'));
-      } finally {
-        setLoading(false);
-      }
+      if (fetchError) throw fetchError;
+      setTemplates(data ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('chooseTemplate.errorLoad'));
+    } finally {
+      setLoading(false);
     }
+  }, [t]);
 
+  useEffect(() => {
     fetchTemplates();
-  }, []);
+  }, [fetchTemplates]);
+
+  async function handleSyncApproved() {
+    setSyncing(true);
+    try {
+      const res = await fetch('/api/whatsapp/templates/sync?status=APPROVED', {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        toast.error(json?.error ?? t('chooseTemplate.errorLoad'));
+        return;
+      }
+      toast.success(
+        `Synced ${json.total ?? 0} approved template(s) from Meta (${json.inserted ?? 0} new, ${json.updated ?? 0} updated).`,
+      );
+      await fetchTemplates();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to sync approved templates');
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   if (loading) {
     return (
@@ -69,11 +93,28 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-semibold text-foreground">{t('chooseTemplate.title')}</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {t('chooseTemplate.subtitle')}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-foreground">{t('chooseTemplate.title')}</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t('chooseTemplate.subtitle')}
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleSyncApproved}
+          disabled={syncing}
+          className="border-border text-foreground"
+        >
+          {syncing ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5" />
+          )}
+          Sync Approved from Meta
+        </Button>
       </div>
 
       {templates.length === 0 ? (
@@ -107,11 +148,10 @@ export function Step1ChooseTemplate({ selectedTemplate, onSelect, onNext, onBack
                   </span>
                 </div>
                 <p className="line-clamp-3 text-xs text-muted-foreground">{template.body_text}</p>
-                <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
-                  <span>{template.language ?? 'en_US'}</span>
-                  {/* Status is omitted on purpose — every template
-                      shown here is already filtered to APPROVED,
-                      so the chip carried no information. */}
+                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span className="inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                    {template.language ?? 'en_US'}
+                  </span>
                 </div>
               </button>
             );

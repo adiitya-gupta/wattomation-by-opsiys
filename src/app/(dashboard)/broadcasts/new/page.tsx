@@ -6,6 +6,9 @@ import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
 import { toast } from 'sonner';
 import { MessageTemplate } from '@/types';
+import type { AudienceConfig } from '@/lib/broadcast-audience';
+import type { BroadcastTemplateMappingConfig } from '@/lib/broadcast-personalize';
+import { DEFAULT_SAFE_SEND_CONFIG, type SafeSendConfig } from '@/lib/broadcast-safety';
 import { Step1ChooseTemplate } from '@/components/broadcasts/step1-choose-template';
 import { Step2SelectAudience } from '@/components/broadcasts/step2-select-audience';
 import { Step3Personalize } from '@/components/broadcasts/step3-personalize';
@@ -25,24 +28,26 @@ export default function NewBroadcastPage() {
   const router = useRouter();
   const t = useTranslations('Broadcasts.new');
   const { accountId } = useAuth();
-  const { createAndSendBroadcast, isProcessing, progress } = useBroadcastSending();
+  const {
+    createAndSendBroadcast,
+    sendTestMessage,
+    cancelSending,
+    isProcessing,
+    progress,
+    safeStatus,
+  } = useBroadcastSending();
 
   const [currentStep, setCurrentStep] = useState(0);
   const [template, setTemplate] = useState<MessageTemplate | null>(null);
-  const [audience, setAudience] = useState<{
-    type: 'all' | 'tags' | 'custom_field' | 'csv';
-    tagIds?: string[];
-    customField?: {
-      fieldId: string;
-      operator: 'is' | 'is_not' | 'contains';
-      value: string;
-    };
-    csvContacts?: { phone: string; name?: string }[];
-    excludeTagIds?: string[];
-  }>({ type: 'all' });
+  const [audience, setAudience] = useState<AudienceConfig>({ type: 'all' });
   const [variables, setVariables] = useState<
     Record<string, { type: 'static' | 'field' | 'custom_field'; value: string }>
   >({});
+  const [mappingConfig, setMappingConfig] = useState<BroadcastTemplateMappingConfig>({
+    body: {},
+  });
+  const [customMessageTemplate, setCustomMessageTemplate] = useState('');
+  const [safeSend, setSafeSend] = useState<SafeSendConfig>(DEFAULT_SAFE_SEND_CONFIG);
   const [headerMediaUrl, setHeaderMediaUrl] = useState('');
   const [name, setName] = useState('');
 
@@ -53,14 +58,11 @@ export default function NewBroadcastPage() {
       const broadcastId = await createAndSendBroadcast({
         name,
         template,
-        audience: {
-          type: audience.type,
-          tagIds: audience.tagIds,
-          customField: audience.customField,
-          csvContacts: audience.csvContacts,
-          excludeTagIds: audience.excludeTagIds,
-        },
+        audience,
         variables,
+        mappingConfig,
+        customMessageTemplate,
+        safeSend,
         headerMediaUrl,
       });
       router.push(`/broadcasts/${broadcastId}`);
@@ -183,15 +185,16 @@ export default function NewBroadcastPage() {
       <div className="relative min-h-[400px]">
         <div
           className="transition-all duration-300 ease-in-out"
-          style={{
-            opacity: isProcessing ? 0.6 : 1,
-            pointerEvents: isProcessing ? 'none' : 'auto',
-          }}
         >
           {currentStep === 0 && (
             <Step1ChooseTemplate
               selectedTemplate={template}
-              onSelect={setTemplate}
+              onSelect={(tpl) => {
+                if (tpl.id !== template?.id) {
+                  setMappingConfig({ body: {} });
+                }
+                setTemplate(tpl);
+              }}
               onNext={() => setCurrentStep(1)}
               onBack={() => router.push('/broadcasts')}
             />
@@ -207,8 +210,13 @@ export default function NewBroadcastPage() {
           {currentStep === 2 && template && (
             <Step3Personalize
               template={template}
+              audience={audience}
               variables={variables}
               onUpdate={setVariables}
+              mappingConfig={mappingConfig}
+              onMappingConfigChange={setMappingConfig}
+              customMessageTemplate={customMessageTemplate}
+              onCustomMessageTemplateChange={setCustomMessageTemplate}
               headerMediaUrl={headerMediaUrl}
               onHeaderMediaUrlChange={setHeaderMediaUrl}
               onNext={() => setCurrentStep(3)}
@@ -221,6 +229,19 @@ export default function NewBroadcastPage() {
               onNameChange={setName}
               template={template}
               audience={audience}
+              safeSend={safeSend}
+              onSafeSendChange={setSafeSend}
+              onTestSend={async (phone) =>
+                sendTestMessage({
+                  phone,
+                  template,
+                  audience,
+                  mappingConfig,
+                  customMessageTemplate,
+                })
+              }
+              onCancelSending={cancelSending}
+              safeStatus={safeStatus}
               onSend={handleSend}
               onSaveDraft={handleSaveDraft}
               onBack={() => setCurrentStep(2)}

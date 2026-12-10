@@ -16,6 +16,9 @@ export interface BroadcastSentItem {
   whatsappMessageId: string;
   params?: string[] | null;
   messageParams?: SendTimeParams | null;
+  /** Personalized message sent via free-text when inside an open 24h session. */
+  textOverride?: string | null;
+  isFreeText?: boolean;
 }
 
 export interface BroadcastMessageTrackerArgs {
@@ -207,21 +210,25 @@ export function createBroadcastMessageTracker(
       const conversationId = await resolveOrCreateConversation(contactId);
       if (!conversationId) return false;
 
-      const renderedText = templateContentText(
-        templateRow,
-        templateBodyParams(item.params, item.messageParams)
-      );
-      const mediaUrl = templateHeaderMediaUrl(templateRow, item.messageParams);
+      const renderedText = item.isFreeText && item.textOverride?.trim()
+        ? item.textOverride.trim()
+        : templateContentText(
+            templateRow,
+            templateBodyParams(item.params, item.messageParams)
+          );
+      const mediaUrl = item.isFreeText
+        ? null
+        : templateHeaderMediaUrl(templateRow, item.messageParams);
       const nowIso = new Date().toISOString();
 
       const { error: msgErr } = await db.from('messages').upsert(
         {
           conversation_id: conversationId,
           sender_type: 'agent',
-          content_type: 'template',
+          content_type: item.isFreeText ? 'text' : 'template',
           content_text: renderedText,
           media_url: mediaUrl,
-          template_name: templateName,
+          template_name: item.isFreeText ? null : templateName,
           message_id: item.whatsappMessageId,
           status: 'sent',
         },

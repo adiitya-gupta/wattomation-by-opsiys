@@ -476,10 +476,13 @@ function ladderLevel(s: string): number {
  */
 function isValidStatusTransition(current: string, incoming: string): boolean {
   if (incoming === 'failed') {
-    return current === 'pending' || current === 'sent'
+    return current === 'pending' || current === 'queued' || current === 'sent'
   }
   if (current === 'failed') {
     return false // failed is terminal
+  }
+  if (current === 'queued' && incoming !== 'queued') {
+    return ladderLevel(incoming) >= 0
   }
   const ci = ladderLevel(current)
   const ii = ladderLevel(incoming)
@@ -566,6 +569,7 @@ async function handleStatusUpdate(
     if (status.status === 'delivered') update.delivered_at = tsIso
     if (status.status === 'read') update.read_at = tsIso
     if (failure) {
+      update.error_code = failure.code ?? null
       update.error_message =
         `[${failure.code}] ${failure.title}` +
         (failure.details ? `: ${failure.details}` : '')

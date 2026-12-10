@@ -224,7 +224,7 @@ describe('planBroadcastResume', () => {
       'pending',
     );
 
-    expect(writes.statusFilter).toEqual(['pending']);
+    expect(writes.statusFilter).toEqual(['pending', 'queued']);
     // Phones are stored sanitized (no leading '+'), same as the shape
     // createBroadcast plans — deliverBroadcast feeds them to
     // phoneVariants from here.
@@ -276,7 +276,23 @@ describe('planBroadcastResume', () => {
       'bc-1',
       'all',
     );
-    expect(allWrites.statusFilter).toEqual(['pending', 'failed']);
+    expect(allWrites.statusFilter).toEqual(['pending', 'queued', 'failed']);
+
+    // failed_fixable skips permanent 131026 errors and retries fixable 131008 errors
+    const { plan: fixablePlan } = await planBroadcastResume(
+      planDb({
+        broadcast: BROADCAST,
+        config: CONFIG,
+        recipients: [
+          { ...recipient('r-perm', '+15551110000'), error_code: 131026, error_message: 'Undeliverable' } as never,
+          { ...recipient('r-fix', '+15552220000'), error_code: 131008, error_message: 'Required parameter missing' } as never,
+        ],
+      }),
+      'acct-1',
+      'bc-1',
+      'failed_fixable',
+    );
+    expect(fixablePlan.planned.map((p) => p.recipientRowId)).toEqual(['r-fix']);
   });
 
   it('treats a missing or malformed params column as no params', async () => {

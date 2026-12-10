@@ -4,6 +4,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Broadcast, BroadcastRecipient, RecipientStatus } from '@/types';
+import {
+  buildBroadcastResultsCsv,
+  isFixableBroadcastFailure,
+} from '@/lib/broadcast-safety';
 import { Button } from '@/components/ui/button';
 import {
   Table,
@@ -117,21 +121,13 @@ function FunnelChart({ steps }: { steps: FunnelStep[] }) {
 
 const RECIPIENT_STATUSES: readonly RecipientStatus[] = [
   'pending',
+  'queued',
   'sent',
   'delivered',
   'read',
   'replied',
   'failed',
 ];
-
-/**
- * CSV export helper — RFC 4180 quoting. Quote every field so
- * commas/newlines/quotes round-trip cleanly.
- */
-function toCsv(rows: string[][]): string {
-  const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
-  return rows.map((r) => r.map(escape).join(',')).join('\n');
-}
 
 function downloadBlob(filename: string, content: string) {
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
@@ -162,7 +158,7 @@ export default function BroadcastDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [resumingScope, setResumingScope] = useState<
-    'pending' | 'failed' | null
+    'pending' | 'failed' | 'failed_fixable' | null
   >(null);
 
   const fetchData = useCallback(async () => {
@@ -207,27 +203,20 @@ export default function BroadcastDetailPage() {
 
   function handleExport() {
     if (!broadcast) return;
-    const header = [
-      t('table.contact'),
-      t('table.phone'),
-      t('table.status'),
-      t('table.sent'),
-      t('table.delivered'),
-      t('table.read'),
-      t('table.error'),
-    ];
-    const rows = recipients.map((r) => [
-      r.contact?.name ?? '',
-      r.contact?.phone ?? '',
-      r.status,
-      r.sent_at ?? '',
-      r.delivered_at ?? '',
-      r.read_at ?? '',
-      r.error_message ?? '',
-    ]);
-    const csv = toCsv([header, ...rows]);
+    const csv = buildBroadcastResultsCsv(
+      recipients.map((r) => ({
+        sourceRow: r.source_row,
+        fallbackName: r.contact?.name ?? '',
+        finalPhone: r.final_phone || r.contact?.phone || '',
+        finalMessage: r.final_message || '',
+        status: r.status,
+        errorCode: r.error_code,
+        errorMessage: r.error_message,
+        sentAt: r.sent_at ?? '',
+      })),
+    );
     const safeName = broadcast.name.replace(/[^a-z0-9-_]+/gi, '-').toLowerCase();
-    downloadBlob(`broadcast-${safeName}-${broadcastId.slice(0, 8)}.csv`, csv);
+    downloadBlob(`broadcast-results-${safeName}-${broadcastId.slice(0, 8)}.csv`, csv);
   }
 
   /**
@@ -236,9 +225,9 @@ export default function BroadcastDetailPage() {
    * The wizard's send loop lives in the tab that started the campaign,
    * so navigating away strands the rest as 'pending' with the broadcast
    * stuck 'sending'. This is the recovery, and the same call retries
-   * failed recipients.
+   * failed (or fixable failed) recipients.
    */
-  async function handleResume(scope: 'pending' | 'failed') {
+  async function handleResume(scope: 'pending' | 'failed' | 'failed_fixable') {
     setResumingScope(scope);
     try {
       const res = await fetch(`/api/whatsapp/broadcast/${broadcastId}/resume`, {
@@ -320,8 +309,18 @@ export default function BroadcastDetailPage() {
 
   const status = getBroadcastStatus(broadcast.status);
 
-  const pendingCount = recipients.filter((r) => r.status === 'pending').length;
+  const pendingCount = recipients.filter(
+    (r) => r.status === 'pending' || r.status === 'queued',
+  ).length;
   const retryableCount = recipients.filter((r) => r.status === 'failed').length;
+  const fixableRetryCount = recipients.filter(
+    (r) =>
+      r.status === 'failed' &&
+      isFixableBroadcastFailure({
+        errorCode: r.error_code,
+        errorMessage: r.error_message,
+      }),
+  ).length;
   // A campaign whose tab went away sits in 'sending' with recipients
   // still pending and nothing left to move them. Name that state rather
   // than leaving a permanently pulsing "sending" badge.
@@ -437,6 +436,22 @@ export default function BroadcastDetailPage() {
                   <PlayCircle className="h-3.5 w-3.5" />
                 )}
                 {t('resumePending', { count: pendingCount })}
+              </Button>
+            )}
+            {fixableRetryCount > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleResume('failed_fixable')}
+                disabled={resumingScope !== null}
+                className="border-primary/40 text-primary hover:bg-primary/10"
+              >
+                {resumingScope === 'failed_fixable' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                Retry failed (fixable only) ({fixableRetryCount})
               </Button>
             )}
             {retryableCount > 0 && (
@@ -565,7 +580,7 @@ export default function BroadcastDetailPage() {
               className="border-border text-muted-foreground hover:bg-muted"
             >
               <Download className="h-3.5 w-3.5" />
-              {t('exportCsv')}
+              Export results CSV
             </Button>
           </div>
         </div>
@@ -601,7 +616,7 @@ export default function BroadcastDetailPage() {
                         {recipient.contact?.name ?? t('unknownContact')}
                       </TableCell>
                       <TableCell className="text-muted-foreground">
-                        {recipient.contact?.phone ?? '-'}
+                        {recipient.final_phone ?? recipient.contact?.phone ?? '-'}
                       </TableCell>
                       <TableCell>
                         <span
@@ -626,7 +641,12 @@ export default function BroadcastDetailPage() {
                           : '-'}
                       </TableCell>
                       <TableCell className="max-w-xs truncate text-xs text-red-400">
-                        {recipient.error_message ?? '-'}
+                        {recipient.error_message
+                          ? recipient.error_code &&
+                            !recipient.error_message.includes(`[${recipient.error_code}]`)
+                            ? `[${recipient.error_code}] ${recipient.error_message}`
+                            : recipient.error_message
+                          : '-'}
                       </TableCell>
                     </TableRow>
                   );
