@@ -67,7 +67,7 @@ export const OPT_OUT_REGEX =
   /\b(stop|unsubscribe|opt[\s-]?out|cancel\s+subscription|remove\s+me|don'?t\s+message\s+me)\b/i
 
 export const HUMAN_REQUEST_REGEX =
-  /\b(human|agent|person|representative|support|talk to someone|speak (to|with) someone|speak to a person|operator)\b/i
+  /^\s*(?:human|agent|representative|support|operator)\s*[.!?]*\s*$|\b(?:human(?:\s+(?:agent|person|representative|support|team|being|operator))?|real\s+(?:person|human|agent|representative)|live\s+(?:agent|person|representative|support|chat)|talk\s+to\s+(?:someone|anyone|a\s+person|an?\s+agent|support|a\s+representative)|speak\s+(?:to|with)\s+(?:someone|anyone|a\s+person|an?\s+agent|support|a\s+representative)|connect\s+(?:me\s+)?(?:to|with)\s+(?:someone|anyone|an?\s+agent|support|a\s+representative|a\s+team\s+member)|hand\s*(?:me\s*)?over\s+(?:to\s+)?(?:someone|an?\s+agent|support|a\s+team\s+member)|(?:need|want)\s+(?:to\s+(?:talk|speak)\s+(?:to|with)\s+)?(?:a\s+)?(?:human|real\s+person|live\s+agent|representative)|support\s+(?:agent|person|team|representative|operator))\b/i
 
 export const PRICING_INTENT_REGEX =
   /\b(pricing|price|prices|cost|costs|rate|rates|package|packages|how much|fee|fees|quote|quotation|explore pricing|option 1|^1$)\b/i
@@ -354,6 +354,49 @@ export function formatPricingPackages(
 const SCHEDULING_CUE_REGEX =
   /\b(cancel|reschedule|tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|am|pm|slot|book|schedule|meeting|call|appointment|\d{1,2}[:.]\d{2})\b/i
 
+function isCustomerQuestionOrGreeting(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (trimmed.includes('?')) return true
+  const lower = trimmed.toLowerCase()
+  if (
+    /^(what|what's|whats|who|where|when|why|how|which|can|could|do|does|did|is|are|will|would|should|tell me|explain|kya|kaise|kaisa|hey|hi|hello|hola|namaste|good morning|good afternoon|good evening)\b/i.test(
+      lower,
+    )
+  ) {
+    return true
+  }
+  return /\b(what is|what are|who are|how do|how does|tell me more|about opsiys|about your company)\b/i.test(
+    lower,
+  )
+}
+
+function hasSentPricingConsultationOffer(
+  state: DeterministicFlowState,
+  messages: ChatMessage[],
+): boolean {
+  if (
+    state.pricingConsultationOfferSent ||
+    state.pricingDiscussed ||
+    state.consultationRequested ||
+    state.currentStage === 'MEETING_BOOKED' ||
+    state.currentStage === 'MEETING_CANCELLED' ||
+    state.status === 'completed'
+  ) {
+    return true
+  }
+  return messages.some(
+    (m) =>
+      m.role === 'assistant' &&
+      (/good understanding of your requirements/i.test(m.content) ||
+        /explore our pricing packages or book a consultation call/i.test(m.content)),
+  )
+}
+
+function looksLikePricingConsultationOffer(text: string): boolean {
+  return /pricing packages|book a consultation|consultation call/i.test(text)
+}
+
 function compactMessagesForPrompt(messages: ChatMessage[]): ChatMessage[] {
   if (messages.length <= 4) return messages
   const cutoff = messages.length - 4
@@ -583,6 +626,7 @@ export async function processConversationFlow(
       })
     }
     state.currentStage = 'MEETING_CANCELLED'
+    state.consultationRequested = false
     await persistFlowState(db, qualificationRecord.id, state, 'MEETING_CANCELLED')
 
     return {
@@ -739,6 +783,7 @@ export async function processConversationFlow(
     // 5D. Prospect declined slot in scheduling
     if (nlpResult.isNegative || isNegativeResponse(userText)) {
       state.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
+      state.consultationRequested = false
       const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
       return {
         text: `No worries at all! Would you prefer to explore our pricing options instead, or suggest another day that suits you better?`,
@@ -840,6 +885,12 @@ export async function processConversationFlow(
   }
 
   // If customer attempted to select a service or tapped a button, but it could not be resolved against tenant catalog:
+  const isQuestionNotSelectingService =
+    !lowerUserText.startsWith('btn_') &&
+    !/^\d+$/.test(lowerUserText) &&
+    !lowerUserText.includes('service') &&
+    isCustomerQuestionOrGreeting(userText)
+
   const isServiceSelectionAttempt =
     priorAssistantText.includes('which of our core services') ||
     priorAssistantText.includes('which service are you interested in') ||
@@ -847,7 +898,12 @@ export async function processConversationFlow(
     lowerUserText.includes('service') ||
     lowerUserText.startsWith('btn_')
 
-  if (isServiceSelectionAttempt && !matchedService && !state.selectedService) {
+  if (
+    isServiceSelectionAttempt &&
+    !isQuestionNotSelectingService &&
+    !matchedService &&
+    !state.selectedService
+  ) {
     console.info('[flow-manager] service resolution unresolvable against catalog:', {
       accountId,
       inputLength: userText.length,
@@ -895,9 +951,15 @@ export async function processConversationFlow(
     state.selectedOption = '2. Book a consultation'
   }
 
+  const customerHasQuestionOrGreeting = isCustomerQuestionOrGreeting(userText)
+
   // 8. Deterministic Flow State Transitions
   // Rule: If customer has already requested consultation, move to Stage D immediately!
-  if (state.consultationRequested && !state.pendingBooking.selectedSlot && state.currentStage !== 'MEETING_BOOKED') {
+  if (
+    (asksConsultation || (state.consultationRequested && !customerHasQuestionOrGreeting)) &&
+    !state.pendingBooking.selectedSlot &&
+    state.currentStage !== 'MEETING_BOOKED'
+  ) {
     state.currentStage = 'SLOT_SELECTION'
     const activeSettings = await getSettings()
     const slots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
@@ -1041,16 +1103,22 @@ export async function processConversationFlow(
     }
   }
 
-  // 9. Natural Language Discovery within Stage A / Follow-up after Service Selection
-  // Limit discovery questions to maxDiscoveryQuestions (default 2)
-  if (state.discoveryQuestionsAsked >= (flowConfig.maxDiscoveryQuestions || 2)) {
-    if (!state.selectedService) {
-      // Discovery limit reached and no service selected yet — present services menu
+  // 9. Natural Language Discovery within Stage A / Post-discovery Q&A
+  // Send the wrap-up pricing/consultation prompt at most once, and never let it
+  // swallow direct customer questions or repeat across subsequent turns.
+  const maxDiscovery = flowConfig.maxDiscoveryQuestions || 2
+  const isPostDiscovery = state.discoveryQuestionsAsked >= maxDiscovery
+  const offerAlreadySent = hasSentPricingConsultationOffer(state, messages)
+
+  if (isPostDiscovery) {
+    if (!state.selectedService && !customerHasQuestionOrGreeting && !offerAlreadySent) {
+      // Discovery limit reached, no service selected yet, and user isn't asking a question — present services menu once
       const serviceList = profile.services.map((s, i) => `${i + 1}. ${s.name}`).join('\n')
       const greeting = effectiveContactName ? `Thanks for sharing those details, ${effectiveContactName}!` : 'Thanks for sharing those details!'
       const text = `${greeting} We can certainly help. Which of our core services would make the biggest difference for you right now?\n\n${serviceList}\n\nOr let me know if you would like to explore pricing or schedule a call!`
 
       state.currentStage = 'STAGE_A_UNDERSTAND'
+      state.pricingConsultationOfferSent = true
       const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
 
       return {
@@ -1060,11 +1128,14 @@ export async function processConversationFlow(
         leadSummary: buildLeadSummary(state, profile),
         pendingPersist,
       }
-    } else {
-      // Service is already selected and discovery limit reached: wrap up discovery and present next steps (never repeat the 6-service menu!)
+    }
+
+    if (state.selectedService && !offerAlreadySent && !customerHasQuestionOrGreeting) {
+      // Service is selected and discovery wrapped up on a non-question statement: send next-steps CTA ONCE
       const greeting = effectiveContactName ? `Thank you, ${effectiveContactName}!` : 'Thank you!'
       const text = `${greeting} I have a good understanding of your requirements for ${state.selectedServiceName}. Would you like to explore our pricing packages or book a consultation call with our team?`
       state.optionsOffered = ['1. Explore pricing', '2. Book a consultation']
+      state.pricingConsultationOfferSent = true
       state.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
       const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
       return {
@@ -1077,15 +1148,15 @@ export async function processConversationFlow(
     }
   }
 
-  // Record user requirement if provided
-  if (userText) {
+  // Record user requirement during active discovery if provided
+  if (userText && !isPostDiscovery) {
     const prevReq = state.informationCollected['requirements']
     state.informationCollected['requirements'] = prevReq
       ? `${prevReq}; ${userText}`
       : userText
   }
 
-  // Ask focused discovery question via LLM within Stage A boundaries
+  // Generate contextual AI reply (discovery question during discovery, or direct Q&A afterwards)
   const promptStart = Date.now()
   const systemPrompt = buildFlowSystemPrompt({
     profile,
@@ -1094,6 +1165,8 @@ export async function processConversationFlow(
     contactName: effectiveContactName,
     basePrompt: config.systemPrompt,
     knowledge: args.knowledge,
+    isPostDiscovery,
+    offerAlreadySent,
   })
   const compactMessages = compactMessagesForPrompt(messages)
   const promptBuildMs = Date.now() - promptStart
@@ -1115,13 +1188,44 @@ export async function processConversationFlow(
     genHandoff = true
   }
 
-  state.discoveryQuestionsAsked += 1
-  state.lastQuestionAsked = generatedText
+  let finalText = generatedText.replace(HANDOFF_SENTINEL, '').trim()
 
-  const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
+  // If discovery reached its limit while answering a customer question and the
+  // one-time pricing/consultation CTA hasn't been sent yet, append it once after the answer.
+  if (
+    state.selectedService &&
+    isPostDiscovery &&
+    !offerAlreadySent &&
+    !genHandoff &&
+    finalText &&
+    !looksLikePricingConsultationOffer(finalText)
+  ) {
+    finalText = `${finalText}\n\nWould you like to explore our pricing packages or book a consultation call with our team?`
+    state.optionsOffered = ['1. Explore pricing', '2. Book a consultation']
+    state.pricingConsultationOfferSent = true
+  } else if (looksLikePricingConsultationOffer(finalText)) {
+    state.pricingConsultationOfferSent = true
+  }
+
+  state.discoveryQuestionsAsked += 1
+  state.lastQuestionAsked = finalText
+
+  const resolvedDbState =
+    state.currentStage === 'MEETING_BOOKED' || qualificationRecord.state === 'MEETING_BOOKED'
+      ? 'MEETING_BOOKED'
+      : state.currentStage === 'MEETING_CANCELLED' || qualificationRecord.state === 'MEETING_CANCELLED'
+        ? 'MEETING_CANCELLED'
+        : state.pricingDiscussed ||
+            state.consultationRequested ||
+            state.pricingConsultationOfferSent ||
+            qualificationRecord.state === 'LEAD_QUALIFIED'
+          ? 'LEAD_QUALIFIED'
+          : 'REQUIREMENT_DISCOVERY'
+
+  const { pending: pendingPersist } = await persistResultState(resolvedDbState)
 
   return {
-    text: generatedText.replace(HANDOFF_SENTINEL, '').trim(),
+    text: finalText,
     handoff: genHandoff,
     state,
     leadSummary: buildLeadSummary(state, profile),
@@ -1438,8 +1542,19 @@ function buildFlowSystemPrompt(args: {
   contactName?: string | null
   basePrompt?: string | null
   knowledge?: string[]
+  isPostDiscovery?: boolean
+  offerAlreadySent?: boolean
 }): string {
-  const { profile, flowConfig, state, contactName, basePrompt, knowledge } = args
+  const {
+    profile,
+    flowConfig,
+    state,
+    contactName,
+    basePrompt,
+    knowledge,
+    isPostDiscovery,
+    offerAlreadySent,
+  } = args
 
   const servicesBlock = state.selectedServiceName
     ? [
@@ -1463,12 +1578,18 @@ function buildFlowSystemPrompt(args: {
     `Current Stage: ${state.currentStage} | Active Preset: ${flowConfig.preset}`,
     '',
     '## CORE CONVERSATION QUALITY RULES (STRICT):',
-    '1. ONE QUESTION PER MESSAGE: Never ask more than one question in a single reply.',
-    '2. NEVER ASK FOR INFORMATION ALREADY PROVIDED: If the prospect already shared what they do, their challenge, or what service they want, do not ask them again!',
-    '3. ACKNOWLEDGE BEFORE ASKING: Genuinely acknowledge what they just said before asking your question.',
-    '4. DO NOT REPEAT QUESTIONS: Never repeat a question you already asked.',
-    '5. DO NOT INVENT PRICES OR BOOKINGS: Only discuss verified pricing packages or offer consultations. Never make up discounts or false availability.',
-    '6. CONCISE: WhatsApp messages must be short (2 to 4 sentences).',
+    '1. ANSWER THE CURRENT QUESTION FIRST: Always directly answer the customer\'s latest message or question (e.g., about the company, greetings, features, or support) before anything else.',
+    '2. ONE QUESTION PER MESSAGE: Never ask more than one question in a single reply.',
+    '3. NEVER ASK FOR INFORMATION ALREADY PROVIDED: If the prospect already shared what they do, their challenge, or what service they want, do not ask them again!',
+    '4. ACKNOWLEDGE BEFORE ASKING: Genuinely acknowledge what they just said before asking anything.',
+    '5. DO NOT REPEAT QUESTIONS: Never repeat a question you already asked.',
+    '6. DO NOT INVENT PRICES OR BOOKINGS: Only discuss verified pricing packages or offer consultations. Never make up discounts or false availability.',
+    '7. CONCISE: WhatsApp messages must be short (2 to 4 sentences).',
+    ...(offerAlreadySent
+      ? [
+          '8. DO NOT REPEAT PRICING OR CONSULTATION CTA: Pricing packages and consultation booking were already offered earlier in this conversation. Do NOT repeat "Would you like to explore our pricing packages or book a consultation call" unless the customer explicitly asks about pricing or booking.',
+        ]
+      : []),
     '',
     ...servicesBlock,
   ]
@@ -1489,10 +1610,14 @@ function buildFlowSystemPrompt(args: {
         ? `- Customer stated requirements: "${state.informationCollected['requirements']}".`
         : '',
       `- CRITICAL RULES:`,
-      `  1. DO NOT ask them to choose or list services again. DO NOT output a catalog or menu of all services.`,
+      `  1. DO NOT ask them to choose or list services again. DO NOT output a catalog or menu of all services unless they explicitly ask what services are offered.`,
       `  2. DO NOT replace or substitute "${state.selectedServiceName}" with any other service or general consultation.`,
-      `  3. Acknowledge their requirement in the context of ${state.selectedServiceName}, explain relevant configured capabilities and benefits, and ask exactly ONE relevant follow-up question (such as expected message volume, peak traffic, current systems/tools, or specific business use case) to understand their setup.`,
-      `  4. If they ask about pricing or quote, explain that pricing depends on scope and workflow requirements, reference any configured pricing rules, and offer a consultation.`,
+      isPostDiscovery
+        ? `  3. DISCOVERY IS COMPLETE: Answer the customer's latest message directly and naturally using the business description, services, FAQs, and knowledge base. Do NOT force another discovery question.`
+        : `  3. First answer any question the customer just asked; otherwise acknowledge their requirement in the context of ${state.selectedServiceName} and ask exactly ONE relevant follow-up question (such as expected message volume, peak traffic, current systems/tools, or specific business use case) to understand their setup.`,
+      offerAlreadySent
+        ? `  4. Only discuss pricing or booking if the customer explicitly asks about them in their latest message.`
+        : `  4. If they ask about pricing or quote, explain that pricing depends on scope and workflow requirements, reference any configured pricing rules, and offer a consultation.`,
     )
   }
 

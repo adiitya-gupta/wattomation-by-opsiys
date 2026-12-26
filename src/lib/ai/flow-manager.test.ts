@@ -1032,6 +1032,253 @@ describe('Deterministic Conversation Flow Manager', () => {
       __resetFlowStateColumnCacheForTests()
     })
   })
+
+  describe('Post-discovery Q&A and single pricing/consultation offer', () => {
+    it('answers 3 different questions directly instead of repeating the stuck wrap-up template (9104af11 regression)', async () => {
+      const { generateReply } = await import('./generate')
+      const genMock = vi.mocked(generateReply)
+      genMock.mockReset()
+      genMock
+        .mockResolvedValueOnce({
+          text: 'OPSIYS is an AI automation and digital solutions agency specializing in WhatsApp AI agents and workflow automation.',
+          handoff: false,
+          usage: null,
+        })
+        .mockResolvedValueOnce({
+          text: "I'm doing great, thank you for asking! How can I help you today?",
+          handoff: false,
+          usage: null,
+        })
+        .mockResolvedValueOnce({
+          text: 'Yes, we integrate with popular CRMs, webhooks, and custom APIs depending on your workflow.',
+          handoff: false,
+          usage: null,
+        })
+
+      const stuckQualificationRow = {
+        id: 'b6570362-7a01-44ef-a087-f818249f6742',
+        account_id: '7498de6d-f333-457d-8545-ef34fdd10c54',
+        contact_id: '67e7215a-5232-4b39-81ac-5d7dd53d6a21',
+        conversation_id: '9104af11-8b45-410c-97f4-0d119134956c',
+        state: 'LEAD_QUALIFIED',
+        requested_service: 'AI & Business Automation',
+        qualification_notes:
+          'Service: AI & Business Automation | Stage: STAGE_B_ACKNOWLEDGE_SERVICE\n---\n' +
+          JSON.stringify({
+            currentFlow: 'service_to_conversion',
+            currentStage: 'STAGE_B_ACKNOWLEDGE_SERVICE',
+            servicesIdentified: ['Website & Web Application Development', 'AI & Business Automation'],
+            selectedService: 'srv-1',
+            selectedServiceName: 'AI & Business Automation',
+            informationCollected: { requirements: 'Hello; At 5pm; But i want to know about opsiys' },
+            lastQuestionAsked: 'Previous reply',
+            optionsOffered: ['1. Explore pricing', '2. Book a consultation'],
+            selectedOption: '1. Explore pricing',
+            discoveryQuestionsAsked: 2,
+            pricingRequested: true,
+            consultationRequested: true,
+            benefitsExplained: true,
+            pricingDiscussed: true,
+            pendingBooking: { selectedSlot: '2026-12-04T03:55:00.000Z' },
+            status: 'completed',
+          }),
+        proposed_slots: [],
+      }
+
+      const tenantConfig: AiConfig = {
+        ...baseConfig,
+        businessProfile: {
+          ...DEFAULT_AI_BUSINESS_PROFILE,
+          businessName: 'OPSIYS',
+          services: [
+            {
+              id: 'srv-1',
+              name: 'AI & Business Automation',
+              description: 'AI agents and WhatsApp automation',
+              benefits: ['Automate customer replies 24/7'],
+              keywords: ['ai', 'automation'],
+            },
+          ],
+        },
+      }
+
+      const db = createMockSupabase(stuckQualificationRow)
+
+      const q1 = await processConversationFlow({
+        db,
+        accountId: '7498de6d-f333-457d-8545-ef34fdd10c54',
+        conversationId: '9104af11-8b45-410c-97f4-0d119134956c',
+        contactId: '67e7215a-5232-4b39-81ac-5d7dd53d6a21',
+        messages: [
+          { role: 'assistant', content: 'Thank you, Aidrew! I have a good understanding of your requirements for AI & Business Automation. Would you like to explore our pricing packages or book a consultation call with our team?' },
+          { role: 'user', content: 'What is opsiys' },
+        ],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+
+      const q2 = await processConversationFlow({
+        db,
+        accountId: '7498de6d-f333-457d-8545-ef34fdd10c54',
+        conversationId: '9104af11-8b45-410c-97f4-0d119134956c',
+        contactId: '67e7215a-5232-4b39-81ac-5d7dd53d6a21',
+        messages: [
+          { role: 'user', content: 'What is opsiys' },
+          { role: 'assistant', content: q1.text },
+          { role: 'user', content: 'How are you' },
+        ],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+
+      const q3 = await processConversationFlow({
+        db,
+        accountId: '7498de6d-f333-457d-8545-ef34fdd10c54',
+        conversationId: '9104af11-8b45-410c-97f4-0d119134956c',
+        contactId: '67e7215a-5232-4b39-81ac-5d7dd53d6a21',
+        messages: [
+          { role: 'user', content: 'How are you' },
+          { role: 'assistant', content: q2.text },
+          { role: 'user', content: 'Do you support custom integrations?' },
+        ],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+
+      expect(genMock).toHaveBeenCalledTimes(3)
+      expect(q1.text).toContain('OPSIYS is an AI automation and digital solutions agency')
+      expect(q2.text).toContain("I'm doing great")
+      expect(q3.text).toContain('Yes, we integrate with popular CRMs')
+      for (const reply of [q1.text, q2.text, q3.text]) {
+        expect(reply).not.toContain('I have a good understanding of your requirements')
+        expect(reply).not.toContain('explore our pricing packages or book a consultation call')
+      }
+      expect(genMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          systemPrompt: expect.stringContaining('ANSWER THE CURRENT QUESTION FIRST'),
+        }),
+      )
+    })
+
+    it('answers the question first and sends the pricing/consultation CTA only once across 3 different questions', async () => {
+      const { generateReply } = await import('./generate')
+      const genMock = vi.mocked(generateReply)
+      genMock.mockReset()
+      genMock
+        .mockResolvedValueOnce({
+          text: 'OPSIYS builds custom WhatsApp AI automation and workflow integrations for growing businesses.',
+          handoff: false,
+          usage: null,
+        })
+        .mockResolvedValueOnce({
+          text: 'Standard workflows launch in 3 to 5 business days after onboarding.',
+          handoff: false,
+          usage: null,
+        })
+        .mockResolvedValueOnce({
+          text: 'Yes, our AI agents support English, Hindi, and 40+ other languages.',
+          handoff: false,
+          usage: null,
+        })
+
+      const preWrapUpRow = {
+        id: 'qual-wrap-once',
+        account_id: 'acct-test',
+        contact_id: 'contact-test',
+        conversation_id: 'conv-wrap-once',
+        state: 'REQUIREMENT_DISCOVERY',
+        requested_service: 'AI & Business Automation',
+        flow_state: {
+          currentFlow: 'service_to_conversion',
+          currentStage: 'STAGE_A_UNDERSTAND',
+          servicesIdentified: ['AI & Business Automation'],
+          selectedService: 'srv-1',
+          selectedServiceName: 'AI & Business Automation',
+          informationCollected: { requirements: 'Automate support' },
+          lastQuestionAsked: 'What tools do you use right now?',
+          optionsOffered: [],
+          selectedOption: null,
+          discoveryQuestionsAsked: 2,
+          pricingRequested: false,
+          consultationRequested: false,
+          benefitsExplained: true,
+          pricingDiscussed: false,
+          pricingConsultationOfferSent: false,
+          pendingBooking: {},
+          status: 'in_progress',
+        },
+        proposed_slots: [],
+      }
+
+      const tenantConfig: AiConfig = {
+        ...baseConfig,
+        businessProfile: {
+          ...DEFAULT_AI_BUSINESS_PROFILE,
+          businessName: 'OPSIYS',
+          services: [
+            {
+              id: 'srv-1',
+              name: 'AI & Business Automation',
+              description: 'AI agents and WhatsApp automation',
+              benefits: ['Automate customer replies 24/7'],
+              keywords: ['ai', 'automation'],
+            },
+          ],
+        },
+      }
+
+      const db = createMockSupabase(preWrapUpRow)
+
+      // Question 1: Answers question FIRST, then attaches the pricing/consultation CTA once
+      const r1 = await processConversationFlow({
+        db,
+        accountId: 'acct-test',
+        conversationId: 'conv-wrap-once',
+        contactId: 'contact-test',
+        messages: [{ role: 'user', content: 'What is OPSIYS?' }],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+      expect(r1.text.startsWith('OPSIYS builds custom WhatsApp AI automation')).toBe(true)
+      expect(r1.text).toContain('Would you like to explore our pricing packages or book a consultation call with our team?')
+      expect(r1.state.pricingConsultationOfferSent).toBe(true)
+
+      // Question 2: Answers directly WITHOUT repeating pricing/consultation CTA
+      const r2 = await processConversationFlow({
+        db,
+        accountId: 'acct-test',
+        conversationId: 'conv-wrap-once',
+        contactId: 'contact-test',
+        messages: [
+          { role: 'user', content: 'What is OPSIYS?' },
+          { role: 'assistant', content: r1.text },
+          { role: 'user', content: 'How long does deployment take?' },
+        ],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+      expect(r2.text).toBe('Standard workflows launch in 3 to 5 business days after onboarding.')
+      expect(r2.text).not.toContain('explore our pricing packages or book a consultation call')
+
+      // Question 3: Answers directly WITHOUT repeating pricing/consultation CTA
+      const r3 = await processConversationFlow({
+        db,
+        accountId: 'acct-test',
+        conversationId: 'conv-wrap-once',
+        contactId: 'contact-test',
+        messages: [
+          { role: 'user', content: 'How long does deployment take?' },
+          { role: 'assistant', content: r2.text },
+          { role: 'user', content: 'Do you support multiple languages?' },
+        ],
+        config: tenantConfig,
+        contactName: 'Aidrew',
+      })
+      expect(r3.text).toBe('Yes, our AI agents support English, Hindi, and 40+ other languages.')
+      expect(r3.text).not.toContain('explore our pricing packages or book a consultation call')
+      expect(genMock).toHaveBeenCalledTimes(3)
+    })
+  })
 })
 
 

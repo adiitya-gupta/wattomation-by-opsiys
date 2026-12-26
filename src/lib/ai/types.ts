@@ -143,6 +143,7 @@ export interface DeterministicFlowState {
   consultationRequested: boolean
   benefitsExplained: boolean
   pricingDiscussed: boolean
+  pricingConsultationOfferSent?: boolean
   pendingBooking: {
     preferredDate?: string | null
     preferredTime?: string | null
