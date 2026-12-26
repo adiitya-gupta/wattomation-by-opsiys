@@ -87,4 +87,25 @@ describe('engineSendText fast path & safety', () => {
 
     expect(h.fromMock).not.toHaveBeenCalled()
   })
+
+  it('does not save failed Meta send as sent', async () => {
+    h.sendTextMessage.mockRejectedValue(new Error('Meta API 500'))
+
+    await expect(
+      engineSendText({
+        accountId: 'acct-1',
+        userId: 'user-1',
+        conversationId: 'conv-1',
+        contactId: 'contact-1',
+        text: 'Hello there!',
+        aiGenerated: true,
+        repliedToWamid: 'wamid.in-1',
+        preloadedContact: { id: 'contact-1', phone: '919876543210', wa_user_id: null },
+        conversationVerified: true,
+        preloadedCredentials: { phoneNumberId: 'pn-1', accessToken: 'tok-1' },
+      }),
+    ).rejects.toThrow('Meta API 500')
+
+    expect(h.fromMock).not.toHaveBeenCalled()
+  })
 })

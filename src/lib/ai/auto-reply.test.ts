@@ -10,10 +10,20 @@ const h = vi.hoisted(() => ({
   engineSendText: vi.fn(),
   loadAccountMetaCredentials: vi.fn(),
   sendTypingIndicator: vi.fn(),
+  sendAlertEmail: vi.fn(),
+  checkAccountQuota: vi.fn(),
+  checkRateLimit: vi.fn(),
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
-    botMessages: [] as { id: string; content_text: string | null; created_at: string }[],
+    botMessages: [] as {
+      id: string
+      content_text: string | null
+      created_at: string
+      status?: string | null
+      replied_to_wamid?: string | null
+    }[],
+    replyLogs: [] as Record<string, unknown>[],
     claim: true as boolean,
     updatePayload: null as Record<string, unknown> | null,
     convUpdatePayload: null as Record<string, unknown> | null,
@@ -31,6 +41,21 @@ vi.mock('@/lib/flows/meta-send', () => ({
 }))
 vi.mock('@/lib/whatsapp/meta-api', () => ({
   sendTypingIndicator: h.sendTypingIndicator,
+}))
+vi.mock('@/lib/observability/alert-email', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/observability/alert-email')>()
+  return {
+    ...actual,
+    sendAlertEmail: h.sendAlertEmail,
+  }
+})
+vi.mock('@/lib/billing/quota', () => ({
+  checkAccountQuota: h.checkAccountQuota,
+  incrementAccountUsage: vi.fn().mockResolvedValue(undefined),
+}))
+vi.mock('@/lib/rate-limit', () => ({
+  checkRateLimit: h.checkRateLimit,
+  RATE_LIMITS: { aiAutoReplyAccount: { limit: 60, windowMs: 60_000 } },
 }))
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
@@ -59,6 +84,14 @@ vi.mock('./admin-client', () => ({
             resolve({ data: h.state.botMessages, error: null }),
         }
         return chain
+      }
+      if (table === 'ai_reply_logs') {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            h.state.replyLogs.push(payload)
+            return Promise.resolve({ error: null })
+          },
+        }
       }
       // conversations or other tables
       return {
@@ -118,6 +151,7 @@ beforeEach(() => {
   }
   h.state.autoResponders = []
   h.state.botMessages = []
+  h.state.replyLogs = []
   h.state.claim = true
   h.state.updatePayload = null
   h.state.convUpdatePayload = null
@@ -132,6 +166,9 @@ beforeEach(() => {
     accessToken: 'tok',
   })
   h.sendTypingIndicator.mockResolvedValue(undefined)
+  h.sendAlertEmail.mockResolvedValue({ sent: true })
+  h.checkAccountQuota.mockResolvedValue({ allowed: true })
+  h.checkRateLimit.mockResolvedValue({ success: true })
 })
 
 describe('dispatchInboundToAiReply — eligibility gates', () => {
@@ -310,25 +347,84 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     )
   })
 
-  it('skips when rapid burst limit is exceeded (>= 5 bot messages in last 2 minutes)', async () => {
+  it('always replies to every new customer message even when text is identical to the previous bot reply', async () => {
     h.state.conv = {
       assigned_agent_id: null,
       ai_autoreply_disabled: false,
-      ai_reply_count: 0,
+      ai_reply_count: 1,
     }
     const now = Date.now()
     h.state.botMessages = [
-      { id: 'b1', content_text: 'm1', created_at: new Date(now - 10000).toISOString() },
-      { id: 'b2', content_text: 'm2', created_at: new Date(now - 20000).toISOString() },
-      { id: 'b3', content_text: 'm3', created_at: new Date(now - 30000).toISOString() },
-      { id: 'b4', content_text: 'm4', created_at: new Date(now - 40000).toISOString() },
-      { id: 'b5', content_text: 'm5', created_at: new Date(now - 50000).toISOString() },
+      {
+        id: 'b1',
+        content_text: 'Hello!',
+        status: 'sent',
+        replied_to_wamid: 'wamid.inbound-0',
+        created_at: new Date(now - 10_000).toISOString(),
+      },
+      { id: 'b2', content_text: 'm2', status: 'sent', replied_to_wamid: 'wamid.old-2', created_at: new Date(now - 20_000).toISOString() },
+      { id: 'b3', content_text: 'm3', status: 'sent', replied_to_wamid: 'wamid.old-3', created_at: new Date(now - 30_000).toISOString() },
+      { id: 'b4', content_text: 'm4', status: 'sent', replied_to_wamid: 'wamid.old-4', created_at: new Date(now - 40_000).toISOString() },
+      { id: 'b5', content_text: 'm5', status: 'sent', replied_to_wamid: 'wamid.old-5', created_at: new Date(now - 50_000).toISOString() },
+    ]
+    h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
+    await dispatchInboundToAiReply({ ...ARGS, inboundMessageId: 'wamid.inbound-new' })
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        text: 'Hello!',
+        repliedToWamid: 'wamid.inbound-new',
+      }),
+    )
+  })
+
+  it('prevents double replies when the same inbound wamid already has a sent bot reply', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 1,
+    }
+    h.state.botMessages = [
+      {
+        id: 'b1',
+        content_text: 'Hello!',
+        status: 'sent',
+        replied_to_wamid: 'wamid.inbound-1',
+        created_at: new Date(Date.now() - 5000).toISOString(),
+      },
     ]
     await dispatchInboundToAiReply(ARGS)
+    expect(h.sendTypingIndicator).not.toHaveBeenCalled()
+    expect(h.generateReply).not.toHaveBeenCalled()
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
-  it('skips when generated reply is identical to previous bot message (loop prevention)', async () => {
+  it('prevents concurrent double replies for the exact same inbound wamid in flight', async () => {
+    let markEntered!: () => void
+    const entered = new Promise<void>((r) => {
+      markEntered = r
+    })
+    let releaseGen!: (value: { text: string; handoff: boolean }) => void
+    h.generateReply.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseGen = resolve
+          markEntered()
+        }),
+    )
+
+    const p1 = dispatchInboundToAiReply({ ...ARGS, inboundMessageId: 'wamid.concurrent-1' })
+    await entered
+    const p2 = dispatchInboundToAiReply({ ...ARGS, inboundMessageId: 'wamid.concurrent-1' })
+
+    releaseGen({ text: 'Only once', handoff: false })
+    await Promise.all([p1, p2])
+
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores failed bot replies when checking wamid deduplication and inactivity', async () => {
     h.state.conv = {
       assigned_agent_id: null,
       ai_autoreply_disabled: false,
@@ -336,14 +432,15 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     }
     h.state.botMessages = [
       {
-        id: 'b1',
+        id: 'b-failed',
         content_text: 'Hello!',
-        created_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+        status: 'failed',
+        replied_to_wamid: 'wamid.inbound-1',
+        created_at: new Date(Date.now() - 5000).toISOString(),
       },
     ]
-    h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
     await dispatchInboundToAiReply(ARGS)
-    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
   })
 
   it('skips when there is nothing to reply to', async () => {
@@ -445,29 +542,116 @@ describe('dispatchInboundToAiReply — handoff', () => {
 })
 
 describe('dispatchInboundToAiReply — provider errors & outbound failures', () => {
-  it('catches and logs AI generation errors without throwing or crashing webhook', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    h.generateReply.mockRejectedValue(new Error('Cloudflare AI 500 internal server error'))
+  it('retries AI once on transient error and sends the generated reply without fallback when retry succeeds', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    h.generateReply
+      .mockRejectedValueOnce(new Error('Cloudflare AI 429 rate limited'))
+      .mockResolvedValueOnce({ text: 'Recovered on retry!', handoff: false })
 
     await expect(dispatchInboundToAiReply(ARGS)).resolves.not.toThrow()
-    expect(h.engineSendText).not.toHaveBeenCalled()
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[ai auto-reply] dispatch failed:',
-      expect.any(Error)
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        text: 'Recovered on retry!',
+        repliedToWamid: 'wamid.inbound-1',
+      }),
     )
-    errorSpy.mockRestore()
+    expect(h.sendAlertEmail).not.toHaveBeenCalled()
+    warnSpy.mockRestore()
   })
 
-  it('catches outbound engineSendText errors without crashing caller', async () => {
+  it('retries once then sends a simple fallback reply, logs to ai_reply_logs, and emails owner when AI fails twice (without logging secrets)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    h.generateReply.mockRejectedValue(
+      new Error('Cloudflare AI 500 internal server error with sk-secret-abc123456'),
+    )
+
+    await expect(dispatchInboundToAiReply(ARGS)).resolves.not.toThrow()
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        aiGenerated: false,
+        repliedToWamid: 'wamid.inbound-1',
+        text: expect.stringContaining('team has been notified'),
+      }),
+    )
+    expect(h.state.replyLogs).toHaveLength(1)
+    expect(h.state.replyLogs[0]).toMatchObject({
+      outcome: 'failed',
+      error_type: 'ai_provider_error',
+      fallback_sent: true,
+      attempt_count: 2,
+      inbound_wamid: 'wamid.inbound-1',
+    })
+    expect(String(h.state.replyLogs[0].reason)).not.toContain('sk-secret-abc123456')
+    expect(h.sendAlertEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ errorType: 'ai_provider_error' }),
+    )
+    errorSpy.mockRestore()
+    warnSpy.mockRestore()
+  })
+
+  it('retries AI quota limit once then sends fallback reply, logs failure, and alerts owner', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    h.checkAccountQuota.mockResolvedValue({
+      allowed: false,
+      reason: 'Monthly AI token limit reached',
+    })
+
+    await expect(dispatchInboundToAiReply(ARGS)).resolves.not.toThrow()
+    expect(h.checkAccountQuota).toHaveBeenCalledTimes(2)
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        aiGenerated: false,
+        repliedToWamid: 'wamid.inbound-1',
+      }),
+    )
+    expect(h.state.replyLogs).toHaveLength(1)
+    expect(h.state.replyLogs[0]).toMatchObject({
+      outcome: 'failed',
+      error_type: 'ai_token_quota_exceeded',
+      fallback_sent: true,
+    })
+    expect(h.sendAlertEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ errorType: 'ai_token_quota_exceeded' }),
+    )
+    warnSpy.mockRestore()
+  })
+
+  it('records skipped replies in ai_reply_logs with exact reason', async () => {
+    h.loadAiConfig.mockResolvedValue(aiConfig({ autoReplyEnabled: false }))
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.state.replyLogs).toHaveLength(1)
+    expect(h.state.replyLogs[0]).toMatchObject({
+      outcome: 'skipped',
+      error_type: 'auto_reply_disabled',
+      inbound_wamid: 'wamid.inbound-1',
+    })
+  })
+
+  it('catches outbound engineSendText errors, logs failure to DB, and sends alert email without crashing caller', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     h.generateReply.mockResolvedValue({ text: 'Hello! How can I help you?', handoff: false })
     h.engineSendText.mockRejectedValue(new Error('Meta send failure or DB constraint error'))
 
     await expect(dispatchInboundToAiReply(ARGS)).resolves.not.toThrow()
     expect(h.engineSendText).toHaveBeenCalledTimes(1)
+    expect(h.state.replyLogs).toContainEqual(
+      expect.objectContaining({
+        outcome: 'failed',
+        error_type: 'outbound_send_failed',
+      }),
+    )
+    expect(h.sendAlertEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ errorType: 'outbound_send_failed' }),
+    )
     expect(errorSpy).toHaveBeenCalledWith(
       '[ai auto-reply] dispatch failed:',
-      expect.any(Error)
+      expect.any(Error),
     )
     errorSpy.mockRestore()
   })

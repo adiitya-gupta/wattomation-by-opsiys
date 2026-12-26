@@ -30,16 +30,21 @@ export function extractCronSecret(request: Request): string {
 }
 
 /**
- * Authenticate a scheduled cron request against `AUTOMATION_CRON_SECRET`.
+ * Authenticate a scheduled cron request against `AUTOMATION_CRON_SECRET`
+ * (or Vercel Cron's `CRON_SECRET`).
  *
  * Security:
- * - 503 Service Unavailable if `AUTOMATION_CRON_SECRET` is not set in environment.
+ * - 503 Service Unavailable if no cron secret is set in environment.
  * - 401 Unauthorized if secret is absent or mismatched.
  * - Constant-time comparison using `crypto.timingSafeEqual` to prevent timing attacks.
  */
 export function authenticateCronRequest(request: Request): CronAuthResult {
-  const expected = process.env.AUTOMATION_CRON_SECRET?.trim()
-  if (!expected) {
+  const candidates = [
+    process.env.AUTOMATION_CRON_SECRET?.trim(),
+    process.env.CRON_SECRET?.trim(),
+  ].filter((v): v is string => Boolean(v))
+
+  if (candidates.length === 0) {
     return {
       authorized: false,
       response: NextResponse.json({ error: 'cron not configured' }, { status: 503 }),
@@ -48,13 +53,17 @@ export function authenticateCronRequest(request: Request): CronAuthResult {
 
   const supplied = extractCronSecret(request)
   const suppliedBuf = Buffer.from(supplied)
-  const expectedBuf = Buffer.from(expected)
 
-  if (
-    suppliedBuf.length === 0 ||
-    suppliedBuf.length !== expectedBuf.length ||
-    !timingSafeEqual(suppliedBuf, expectedBuf)
-  ) {
+  const authorized = candidates.some((expected) => {
+    const expectedBuf = Buffer.from(expected)
+    return (
+      suppliedBuf.length > 0 &&
+      suppliedBuf.length === expectedBuf.length &&
+      timingSafeEqual(suppliedBuf, expectedBuf)
+    )
+  })
+
+  if (!authorized) {
     return {
       authorized: false,
       response: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }),

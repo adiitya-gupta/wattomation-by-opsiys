@@ -248,6 +248,8 @@ export interface Message {
   status: MessageStatus;
   created_at: string;
   reply_to_message_id?: string;
+  /** Inbound Meta message ID (wamid) this bot reply answered. Migration 057. */
+  replied_to_wamid?: string | null;
   /**
    * Only set when `content_type === 'interactive'` — the stable id of
    * the button or list row the customer tapped. The Flows engine uses

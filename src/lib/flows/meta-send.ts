@@ -105,6 +105,8 @@ interface SendTextEngineArgs {
   preloadedCredentials?: MetaCredentials | null
   /** Optional timing callback invoked as soon as Meta API acknowledges the send. */
   onMetaAck?: (metaDurationMs: number) => void
+  /** Inbound Meta wamid this bot reply answers, used to prevent duplicate replies per inbound message. */
+  repliedToWamid?: string | null
 }
 
 /**
@@ -203,18 +205,33 @@ export async function engineSendText(
   args.onMetaAck?.(performance.now() - tMetaStart)
 
   const nowIso = new Date().toISOString()
+  const messageInsert: Record<string, unknown> = {
+    conversation_id: args.conversationId,
+    sender_type: 'bot',
+    content_type: 'text',
+    content_text: args.text,
+    message_id: waMessageId,
+    status: 'sent',
+    ai_generated: args.aiGenerated ?? false,
+  }
+  if (args.repliedToWamid) {
+    messageInsert.replied_to_wamid = args.repliedToWamid
+  }
+
   const postWrites: Promise<unknown>[] = [
     Promise.resolve(
-      db.from('messages').insert({
-        conversation_id: args.conversationId,
-        sender_type: 'bot',
-        content_type: 'text',
-        content_text: args.text,
-        message_id: waMessageId,
-        status: 'sent',
-        ai_generated: args.aiGenerated ?? false,
-      }),
-    ).then(({ error: msgErr }) => {
+      db.from('messages').insert(messageInsert),
+    ).then(async ({ error: msgErr }) => {
+      if (msgErr && args.repliedToWamid) {
+        const lower = (msgErr.message ?? '').toLowerCase()
+        if (lower.includes('replied_to_wamid') && (lower.includes('column') || lower.includes('schema cache'))) {
+          const { replied_to_wamid: _omit, ...fallbackInsert } = messageInsert
+          void _omit
+          const retry = await db.from('messages').insert(fallbackInsert)
+          if (!retry.error) return
+          throw new Error(t('send.dbInsertFailed', { message: retry.error.message }))
+        }
+      }
       if (msgErr) {
         throw new Error(t('send.dbInsertFailed', { message: msgErr.message }))
       }
@@ -329,6 +346,9 @@ export async function engineSendMedia(
     }
   }
   if (lastError) throw lastError
+  if (!waMessageId) {
+    throw new Error('WhatsApp API did not return a message confirmation ID')
+  }
 
   if (sendTarget.isPhone && workingPhone !== sanitized) {
     await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)
@@ -501,6 +521,9 @@ async function sendInteractiveViaMeta(
     }
   }
   if (lastError) throw lastError
+  if (!waMessageId) {
+    throw new Error('WhatsApp API did not return a message confirmation ID')
+  }
 
   if (sendTarget.isPhone && workingPhone !== sanitized) {
     await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)

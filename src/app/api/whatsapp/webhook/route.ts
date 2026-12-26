@@ -22,6 +22,7 @@ import { readCappedBody } from '@/lib/whatsapp/webhook-body'
 import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations/engine'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply, type AutoReplyTimingTrace } from '@/lib/ai/auto-reply'
+import { recordAiReplyLog } from '@/lib/ai/reply-logs'
 import { loadAiConfig, resolveConversationMode } from '@/lib/ai/config'
 import { aiContextMessageLimit } from '@/lib/ai/defaults'
 import { retrieveKnowledge } from '@/lib/ai/knowledge'
@@ -963,26 +964,37 @@ async function processMessage(
     }),
     shouldPrefetchAi
       ? safePrefetch(async () => {
-          const msgQ = db
+          let msgQ = db
             .from('messages')
-            .select('id, sender_type, content_type, content_text, created_at')
+            .select('id, sender_type, content_type, content_text, status, replied_to_wamid, created_at')
             .eq('conversation_id', conversation.id)
           if (!hasMethod(msgQ, 'order')) return null
+          if (hasMethod(msgQ, 'neq')) {
+            msgQ = msgQ.neq('status', 'failed')
+          }
           const { data, error } = await msgQ
             .order('created_at', { ascending: false })
             .limit(Math.max(msgLimit + 10, 20))
           if (error || !Array.isArray(data) || data.length === 0) return null
-          const rows = data as Array<{
+          const rows = (data as Array<{
             id: string
             sender_type: 'customer' | 'agent' | 'bot'
             content_type?: string | null
             content_text: string | null
+            status?: string | null
+            replied_to_wamid?: string | null
             created_at: string
-          }>
+          }>).filter((r) => r.status !== 'failed')
           const botMessages = rows
             .filter((r) => r.sender_type === 'bot')
             .slice(0, 10)
-            .map((r) => ({ id: r.id, content_text: r.content_text, created_at: r.created_at }))
+            .map((r) => ({
+              id: r.id,
+              content_text: r.content_text,
+              created_at: r.created_at,
+              status: r.status ?? null,
+              replied_to_wamid: r.replied_to_wamid ?? null,
+            }))
           const chatMessages: ChatMessage[] = rows
             .filter(
               (r) =>
@@ -1177,12 +1189,56 @@ async function processMessage(
     })
   } else if (automationReplied) {
     console.info(`[webhook] skipping AI auto-reply: message ${message.id} was already answered by an automation`)
+    deferredTasks.push(
+      recordAiReplyLog(db, {
+        accountId,
+        conversationId: conversation.id,
+        contactId: contactRecord.id,
+        inboundWamid: message.id,
+        outcome: 'skipped',
+        errorType: 'webhook_automation_replied',
+        reason: 'Inbound message was already answered by an automation',
+      }),
+    )
   } else if (!inboundText.trim()) {
     console.info(`[webhook] skipping AI auto-reply: message ${message.id} has no text content`)
+    deferredTasks.push(
+      recordAiReplyLog(db, {
+        accountId,
+        conversationId: conversation.id,
+        contactId: contactRecord.id,
+        inboundWamid: message.id,
+        outcome: 'skipped',
+        errorType: 'webhook_non_text',
+        reason: `Inbound message type ${message.type} has no text content`,
+      }),
+    )
   } else if (interactiveReplyId) {
     console.info(`[webhook] skipping AI auto-reply: message ${message.id} is an interactive reply (${interactiveReplyId})`)
+    deferredTasks.push(
+      recordAiReplyLog(db, {
+        accountId,
+        conversationId: conversation.id,
+        contactId: contactRecord.id,
+        inboundWamid: message.id,
+        outcome: 'skipped',
+        errorType: 'webhook_interactive_reply',
+        reason: `Interactive reply (${interactiveReplyId}) bypassed plain-text AI`,
+      }),
+    )
   } else if (contentConsumed) {
     console.info(`[webhook] skipping AI auto-reply: message ${message.id} was consumed by ${flowConsumed ? 'flow' : 'automation'}`)
+    deferredTasks.push(
+      recordAiReplyLog(db, {
+        accountId,
+        conversationId: conversation.id,
+        contactId: contactRecord.id,
+        inboundWamid: message.id,
+        outcome: 'skipped',
+        errorType: flowConsumed ? 'webhook_flow_consumed' : 'webhook_automation_consumed',
+        reason: `Inbound message consumed by ${flowConsumed ? 'flow' : 'automation'}`,
+      }),
+    )
   }
 
   // message.received webhook (public API) ordered after conversation.created when newly opened.

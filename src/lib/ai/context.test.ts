@@ -3,12 +3,16 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildConversationContext } from './context'
 
 /** Minimal fake matching the query chain in buildConversationContext:
- *  from().select().eq().eq().order().limit() → { data, error }. */
-function fakeDb(rows: unknown[]): SupabaseClient {
+ *  from().select().eq().eq().neq().order().limit() → { data, error }. */
+function fakeDb(rows: unknown[], capturedNeq?: Array<[string, unknown]>): SupabaseClient {
   const chain = {
     from: () => chain,
     select: () => chain,
     eq: () => chain,
+    neq: (col: string, val: unknown) => {
+      capturedNeq?.push([col, val])
+      return chain
+    },
     order: () => chain,
     limit: () => Promise.resolve({ data: rows, error: null }),
   }
@@ -49,5 +53,26 @@ describe('buildConversationContext', () => {
       'conv-1',
     )
     expect(out).toEqual([{ role: 'user', content: 'real' }])
+  })
+
+  it('excludes failed sends from AI chat history via SQL neq and row filtering', async () => {
+    const neqCalls: Array<[string, unknown]> = []
+    const out = await buildConversationContext(
+      fakeDb(
+        [
+          { sender_type: 'bot', content_text: 'Failed bot reply', status: 'failed' },
+          { sender_type: 'agent', content_text: 'Failed agent reply', status: 'failed' },
+          { sender_type: 'bot', content_text: 'Sent bot reply', status: 'sent' },
+          { sender_type: 'customer', content_text: 'hi', status: 'delivered' },
+        ],
+        neqCalls,
+      ),
+      'conv-1',
+    )
+    expect(neqCalls).toEqual([['status', 'failed']])
+    expect(out).toEqual([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Sent bot reply' },
+    ])
   })
 })

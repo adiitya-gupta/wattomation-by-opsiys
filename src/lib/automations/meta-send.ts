@@ -224,6 +224,9 @@ async function sendViaMeta(input: SendInput): Promise<{ whatsapp_message_id: str
     }
   }
   if (lastError) throw lastError
+  if (!waMessageId) {
+    throw new Error('WhatsApp API did not return a message confirmation ID')
+  }
 
   if (sendTarget.isPhone && workingPhone !== sanitized) {
     await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)

@@ -457,6 +457,9 @@ export async function sendMessageToConversation(
     }
 
     if (lastError) throw lastError;
+    if (!waMessageId) {
+      throw new Error('WhatsApp API did not return a message confirmation ID');
+    }
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Unknown Meta API error';

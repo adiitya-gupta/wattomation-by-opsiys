@@ -21,6 +21,46 @@ import {
   processConversationFlow,
   type LeadQualificationRecord,
 } from './flow-manager'
+import { AiError } from './types'
+import { recordAiReplyLog } from './reply-logs'
+import { sanitizeAlertText, sendAlertEmail } from '@/lib/observability/alert-email'
+
+export const DEFAULT_SIMPLE_FALLBACK_REPLY =
+  "Thanks for your message! I'm experiencing a brief technical delay right now — our team has been notified and will reply to you shortly."
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function classifyAiErrorType(err: unknown): string {
+  if (err instanceof AiError || (err && typeof err === 'object' && 'code' in err)) {
+    const code = String((err as { code?: unknown }).code ?? '').toLowerCase()
+    if (code === 'rate_limited') return 'ai_rate_limited'
+    if (code === 'invalid_key') return 'ai_invalid_key'
+    if (code === 'timeout') return 'ai_timeout'
+    if (code === 'network_error') return 'ai_network_error'
+    if (code === 'unsupported_provider') return 'ai_unsupported_provider'
+    if (code) return `ai_${code}`
+  }
+  const msg = sanitizeAlertText(err).toLowerCase()
+  if (msg.includes('429') || msg.includes('rate limit') || msg.includes('quota')) {
+    return 'ai_rate_limited'
+  }
+  if (msg.includes('timeout')) return 'ai_timeout'
+  if (msg.includes('401') || msg.includes('403') || msg.includes('invalid') && msg.includes('key')) {
+    return 'ai_invalid_key'
+  }
+  return 'ai_provider_error'
+}
+
+export function resolveSimpleFallbackReply(config?: AiConfig | null): string {
+  const configured = config?.messageTemplates?.fallback?.trim()
+  if (configured) return configured
+  const envFallback = process.env.AI_FALLBACK_REPLY?.trim()
+  if (envFallback) return envFallback
+  return DEFAULT_SIMPLE_FALLBACK_REPLY
+}
 
 export interface AutoReplyTimingTrace {
   webhookArrivalWallMs?: number
@@ -64,7 +104,13 @@ interface DispatchArgs {
   } | null
   preloadedCredentials?: MetaCredentials | null
   preloadedMessages?: ChatMessage[] | null
-  preloadedBotMessages?: Array<{ id: string; content_text: string | null; created_at: string }> | null
+  preloadedBotMessages?: Array<{
+    id: string
+    content_text: string | null
+    created_at: string
+    status?: string | null
+    replied_to_wamid?: string | null
+  }> | null
   preloadedQualification?: LeadQualificationRecord | null
   preloadedKnowledge?: string[] | null
   preloadedQuota?: { allowed: boolean; reason?: string } | null
@@ -74,6 +120,8 @@ interface DispatchArgs {
   deferredTasks?: Promise<unknown>[]
   /** Optional stage timing collector for structured E2E latency telemetry */
   timingTrace?: AutoReplyTimingTrace
+  /** Optional retry backoff override in ms (defaults to 400ms outside Vitest, 0ms in tests). */
+  retryDelayMs?: number
 }
 
 /**
@@ -109,6 +157,13 @@ export function isOpsiysAccount(accountId: string): boolean {
   return accountId === configured
 }
 
+/**
+ * In-flight lock per `(conversationId, inboundMessageId)` to prevent
+ * concurrent double replies for the exact same inbound WhatsApp message
+ * while generation/sending is in progress.
+ */
+const inFlightInboundWamids = new Set<string>()
+
 export async function dispatchInboundToAiReply(
   args: DispatchArgs,
 ): Promise<void> {
@@ -135,15 +190,112 @@ export async function dispatchInboundToAiReply(
     preloadedAutomations,
     deferredTasks,
     timingTrace,
+    retryDelayMs: callerRetryDelayMs,
   } = args
 
-  try {
-    if (automationReplied) {
-      console.info(`[ai auto-reply] skipping: message was already answered by an automation`)
+  const retryDelayMs = callerRetryDelayMs ?? (process.env.VITEST ? 0 : 400)
+  let db: ReturnType<typeof supabaseAdmin> | null = null
+
+  const saveAndMaybeFinish = async (
+    task: Promise<unknown>,
+  ): Promise<void> => {
+    if (deferredTasks) {
+      deferredTasks.push(task)
+    } else {
+      await task
+    }
+  }
+
+  const logSkip = async (
+    errorType: string,
+    reason: string,
+    extra: {
+      provider?: string | null
+      model?: string | null
+      metadata?: Record<string, unknown>
+    } = {},
+  ): Promise<void> => {
+    await saveAndMaybeFinish(
+      recordAiReplyLog(db, {
+        accountId,
+        conversationId,
+        contactId,
+        inboundWamid: inboundMessageId ?? null,
+        outcome: 'skipped',
+        errorType,
+        reason,
+        provider: extra.provider ?? null,
+        model: extra.model ?? null,
+        metadata: extra.metadata,
+      }),
+    )
+  }
+
+  const logAndAlertFailure = async (args: {
+    errorType: string
+    reason: string
+    attemptCount?: number
+    fallbackSent?: boolean
+    provider?: string | null
+    model?: string | null
+    metadata?: Record<string, unknown>
+  }): Promise<void> => {
+    const cleanReason = sanitizeAlertText(args.reason, 450) || 'Unknown error'
+    const logPromise = recordAiReplyLog(db, {
+      accountId,
+      conversationId,
+      contactId,
+      inboundWamid: inboundMessageId ?? null,
+      outcome: 'failed',
+      errorType: args.errorType,
+      reason: cleanReason,
+      attemptCount: args.attemptCount ?? 1,
+      fallbackSent: Boolean(args.fallbackSent),
+      provider: args.provider ?? null,
+      model: args.model ?? null,
+      metadata: args.metadata,
+    })
+
+    const alertPromise = sendAlertEmail({
+      db,
+      errorType: args.errorType,
+      subject: `[Wattomation Alert] WhatsApp Reply Failure (${args.errorType})`,
+      text: [
+        `WhatsApp AI auto-reply failed or fell back.`,
+        '',
+        `Account ID: ${accountId}`,
+        `Conversation ID: ${conversationId}`,
+        `Inbound WAMID: ${inboundMessageId ?? 'none'}`,
+        `Error Type: ${args.errorType}`,
+        `Attempts: ${args.attemptCount ?? 1}`,
+        `Fallback Reply Sent: ${args.fallbackSent ? 'Yes' : 'No'}`,
+        `Reason: ${cleanReason}`,
+      ].join('\n'),
+    })
+
+    await saveAndMaybeFinish(Promise.allSettled([logPromise, alertPromise]))
+  }
+
+  const wamidLockKey = inboundMessageId ? `${conversationId}:${inboundMessageId}` : null
+  if (wamidLockKey) {
+    if (inFlightInboundWamids.has(wamidLockKey)) {
+      console.info(
+        `[ai auto-reply] skipping: inbound message ${inboundMessageId} is already being processed in conversation ${conversationId}`,
+      )
+      await logSkip('already_processing_wamid', `Inbound wamid ${inboundMessageId} is already in flight`)
       return
     }
+    inFlightInboundWamids.add(wamidLockKey)
+  }
 
-    const db = supabaseAdmin()
+  try {
+    db = supabaseAdmin()
+
+    if (automationReplied) {
+      console.info(`[ai auto-reply] skipping: message was already answered by an automation`)
+      await logSkip('automation_replied', 'Inbound message was already answered by an automation')
+      return
+    }
 
     const tConfigStart = performance.now()
     const config =
@@ -154,6 +306,7 @@ export async function dispatchInboundToAiReply(
 
     if (!config || !config.autoReplyEnabled) {
       console.info(`[ai auto-reply] skipping: account ${accountId} auto-reply is disabled or config missing`)
+      await logSkip('auto_reply_disabled', 'Account AI auto-reply is disabled or config is missing')
       return
     }
 
@@ -162,6 +315,15 @@ export async function dispatchInboundToAiReply(
       preloadedMessages && preloadedMessages.length > 0
         ? latestUserMessage(preloadedMessages)
         : null
+
+    let botMsgsQuery = db
+      .from('messages')
+      .select('id, content_text, status, replied_to_wamid, created_at')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'bot')
+    if (typeof (botMsgsQuery as unknown as { neq?: unknown }).neq === 'function') {
+      botMsgsQuery = botMsgsQuery.neq('status', 'failed')
+    }
 
     const [
       convRes,
@@ -175,19 +337,15 @@ export async function dispatchInboundToAiReply(
       preloadedConversation
         ? Promise.resolve({ data: preloadedConversation, error: null })
         : db
-            .from('conversations')
-            .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
-            .eq('id', conversationId)
-            .maybeSingle(),
+          .from('conversations')
+          .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
+          .eq('id', conversationId)
+          .maybeSingle(),
       preloadedBotMessages
         ? Promise.resolve({ data: preloadedBotMessages, error: null })
-        : db
-            .from('messages')
-            .select('id, content_text, created_at')
-            .eq('conversation_id', conversationId)
-            .eq('sender_type', 'bot')
-            .order('created_at', { ascending: false })
-            .limit(10),
+        : botMsgsQuery
+          .order('created_at', { ascending: false })
+          .limit(25),
       preloadedMessages
         ? Promise.resolve(preloadedMessages)
         : buildConversationContext(db, conversationId),
@@ -197,10 +355,10 @@ export async function dispatchInboundToAiReply(
       preloadedContact
         ? Promise.resolve({ data: preloadedContact, error: null })
         : db
-            .from('contacts')
-            .select('name, phone')
-            .eq('id', contactId)
-            .maybeSingle(),
+          .from('contacts')
+          .select('name, phone')
+          .eq('id', contactId)
+          .maybeSingle(),
       preloadedRateLimitOk === true
         ? Promise.resolve({ success: true })
         : checkRateLimit(`ai-autoreply:${accountId}`, RATE_LIMITS.aiAutoReplyAccount),
@@ -214,15 +372,40 @@ export async function dispatchInboundToAiReply(
     const conv = convRes.data
     const convErr = convRes.error
     if (convErr || !conv) {
-      console.warn(`[ai auto-reply] skipping: conversation ${conversationId} query failed or not found:`, convErr)
+      console.warn(`[ai auto-reply] skipping: conversation ${conversationId} query failed or not found:`, sanitizeAlertText(convErr))
+      await logSkip('conversation_not_found', convErr ? sanitizeAlertText(convErr) : 'Conversation not found')
       return
     }
     if (conv.assigned_agent_id) {
       console.info(`[ai auto-reply] skipping: conversation ${conversationId} is owned by human agent ${conv.assigned_agent_id}`)
+      await logSkip('human_assigned', `Conversation is assigned to human agent ${conv.assigned_agent_id}`)
       return
     }
 
-    const botMessages = (botMsgsRes.data || []) as { id: string; content_text: string | null; created_at: string }[]
+    const botMessages = (
+      (botMsgsRes.data || []) as Array<{
+        id: string
+        content_text: string | null
+        created_at: string
+        status?: string | null
+        replied_to_wamid?: string | null
+      }>
+    ).filter((m) => m.status !== 'failed')
+
+    // Deduplicate strictly by inbound WhatsApp message ID (wamid) so the same
+    // customer message never triggers a second reply, while every genuinely
+    // new customer message is always answered even if reply text repeats.
+    if (
+      inboundMessageId &&
+      botMessages.some((m) => m.replied_to_wamid === inboundMessageId)
+    ) {
+      console.info(
+        `[ai auto-reply] skipping: inbound message ${inboundMessageId} already has a bot reply in conversation ${conversationId}`,
+      )
+      await logSkip('already_replied_wamid', `Inbound wamid ${inboundMessageId} already received a bot reply`)
+      return
+    }
+
     const lastBotMsg = botMessages[0]
     const lastBotTime = lastBotMsg?.created_at ? new Date(lastBotMsg.created_at).getTime() : 0
     const timeSinceLastBot = lastBotTime > 0 ? Date.now() - lastBotTime : Infinity
@@ -257,37 +440,45 @@ export async function dispatchInboundToAiReply(
 
     if (conv.ai_autoreply_disabled) {
       console.info(`[ai auto-reply] skipping: auto-reply is disabled for conversation ${conversationId} (prior handoff in active cycle)`)
+      await logSkip('conversation_autoreply_disabled', 'Auto-reply is disabled on this conversation (prior handoff in active cycle)')
       return
     }
 
     if ((conv.ai_reply_count ?? 0) >= config.autoReplyMaxPerConversation) {
+      const capReason = `Conversation reached active cycle cap (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation})`
       console.info(
         `[ai auto-reply] skipping: conversation ${conversationId} reached cap (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation}) in active cycle (last bot reply was ${timeSinceLastBot === Infinity ? 'unknown' : Math.round(timeSinceLastBot / 60000) + 'm'} ago)`,
       )
-      return
-    }
-
-    // Loop protection 1: Rapid burst check (skip if >= 5 bot messages in last 2 minutes)
-    const twoMinutesAgo = Date.now() - 120_000
-    const recentBurstCount = botMessages.filter(
-      (m) => m.created_at && new Date(m.created_at).getTime() > twoMinutesAgo,
-    ).length
-
-    if (recentBurstCount >= 5) {
-      console.warn(
-        `[ai auto-reply] skipping: rapid burst limit exceeded for conversation ${conversationId} (${recentBurstCount} bot replies in last 2 minutes)`,
-      )
+      await logSkip('conversation_cap_reached', capReason, {
+        provider: config.provider,
+        model: config.model,
+        metadata: { ai_reply_count: conv.ai_reply_count, max: config.autoReplyMaxPerConversation },
+      })
       return
     }
 
     if (messages.length === 0) {
       console.info(`[ai auto-reply] skipping: conversation ${conversationId} has no message history`)
+      await logSkip('no_message_history', 'Conversation has no text message history to reply to')
       return
     }
 
+    // Check token quota (retry once if hit, then fall back cleanly instead of ghosting)
+    let limitFailure: { errorType: string; reason: string; attempts: number } | null = null
     if (!tokenQuota.allowed) {
-      console.warn(`[ai auto-reply] account ${accountId} exceeded AI token quota: ${tokenQuota.reason}`)
-      return
+      await sleepMs(retryDelayMs)
+      const retryQuota = preloadedQuota
+        ? preloadedQuota
+        : await checkAccountQuota(db, accountId, 'ai_tokens')
+      if (!retryQuota.allowed) {
+        const quotaReason = retryQuota.reason || 'Account exceeded AI token quota'
+        console.warn(`[ai auto-reply] account ${accountId} exceeded AI token quota after retry: ${sanitizeAlertText(quotaReason)}`)
+        limitFailure = {
+          errorType: 'ai_token_quota_exceeded',
+          reason: quotaReason,
+          attempts: 2,
+        }
+      }
     }
 
     // In automation_first mode, check whether this conversation was explicitly handed over to AI.
@@ -297,12 +488,12 @@ export async function dispatchInboundToAiReply(
       const qualRow = preloadedQualification
         ? preloadedQualification
         : (
-            await db
-              .from('ai_lead_qualifications')
-              .select('state')
-              .eq('conversation_id', conversationId)
-              .maybeSingle()
-          ).data
+          await db
+            .from('ai_lead_qualifications')
+            .select('state')
+            .eq('conversation_id', conversationId)
+            .maybeSingle()
+        ).data
       const isAlreadyHandedOver =
         typeof qualRow?.state === 'string' &&
         qualRow.state.length > 0 &&
@@ -312,18 +503,18 @@ export async function dispatchInboundToAiReply(
       if (!isAlreadyHandedOver) {
         const autoResponders = preloadedAutomations
           ? preloadedAutomations.filter(
-              (a) =>
-                a.trigger_type === 'new_message_received' ||
-                a.trigger_type === 'keyword_match',
-            )
+            (a) =>
+              a.trigger_type === 'new_message_received' ||
+              a.trigger_type === 'keyword_match',
+          )
           : (
-              await db
-                .from('automations')
-                .select('id, trigger_type, trigger_config')
-                .eq('account_id', accountId)
-                .eq('is_active', true)
-                .in('trigger_type', ['new_message_received', 'keyword_match'])
-            ).data
+            await db
+              .from('automations')
+              .select('id, trigger_type, trigger_config')
+              .eq('account_id', accountId)
+              .eq('is_active', true)
+              .in('trigger_type', ['new_message_received', 'keyword_match'])
+          ).data
 
         if (autoResponders && autoResponders.length > 0) {
           const hasCatchAll = autoResponders.some(
@@ -331,6 +522,7 @@ export async function dispatchInboundToAiReply(
           )
           if (hasCatchAll) {
             console.info(`[ai auto-reply] skipping: account ${accountId} has active new_message_received automation in automation_first mode`)
+            await logSkip('automation_first_skipped', 'Active new_message_received automation owns reply in automation_first mode')
             return
           }
 
@@ -345,15 +537,26 @@ export async function dispatchInboundToAiReply(
 
           if (matchesKeyword) {
             console.info(`[ai auto-reply] skipping: incoming message matched active keyword automation in automation_first mode`)
+            await logSkip('automation_first_skipped', 'Incoming message matched keyword automation in automation_first mode')
             return
           }
         }
       }
     }
 
-    if (!acctLimit.success) {
-      console.warn(`[ai auto-reply] account ${accountId} hit the per-account rate limit — skipping this inbound.`)
-      return
+    if (!limitFailure && !acctLimit.success) {
+      await sleepMs(retryDelayMs)
+      const retryLimit = preloadedRateLimitOk === true
+        ? { success: true }
+        : await checkRateLimit(`ai-autoreply:${accountId}`, RATE_LIMITS.aiAutoReplyAccount)
+      if (!retryLimit.success) {
+        console.warn(`[ai auto-reply] account ${accountId} hit the per-account rate limit after retry — sending fallback reply.`)
+        limitFailure = {
+          errorType: 'ai_rate_limit_exceeded',
+          reason: 'Account AI auto-reply rate limit exceeded',
+          attempts: 2,
+        }
+      }
     }
 
     // Fire typing indicator asynchronously only after all eligibility gates pass
@@ -363,20 +566,10 @@ export async function dispatchInboundToAiReply(
         accountId,
         inboundMessageId,
         preloadedCredentials ?? undefined,
-      ).catch((err) => console.warn('[ai auto-reply] typing indicator send failed:', err))
+      ).catch((err) => console.warn('[ai auto-reply] typing indicator send failed:', sanitizeAlertText(err)))
     }
 
     const tPreDb = performance.now() - tStart
-
-    // Ground the reply in the account's knowledge base if not prefetched
-    const tKnowledgeStart = performance.now()
-    const knowledge =
-      prefetchedKnowledge !== null
-        ? prefetchedKnowledge
-        : await retrieveKnowledge(db, accountId, config, latestUserMessage(messages))
-    const tKnowledge =
-      prefetchedKnowledge !== null ? 0 : performance.now() - tKnowledgeStart
-
     const contactRow = (contactRes?.data as PreloadedContact | null) || null
     const maxOutputTokens = autoReplyMaxOutputTokens()
 
@@ -385,59 +578,120 @@ export async function dispatchInboundToAiReply(
     let usage: AiUsage | null = null
     let pendingFlowPersist: Promise<void> | undefined
     let llmTimings: { promptBuildMs: number; llmMs: number; promptChars: number } | null = null
+    let tKnowledge = 0
+    let tGen = 0
+    let usedFallbackReply = false
 
-    const tGenStart = performance.now()
-    try {
-      const flowResult = await processConversationFlow({
-        db,
-        accountId,
-        conversationId,
-        contactId,
-        messages,
-        config,
-        contactName: contactRow?.name || null,
-        contactPhone: contactRow?.phone || null,
-        preloadedQualification,
-        knowledge,
-        deferPersist: true,
-        maxTokens: maxOutputTokens,
-        onLlmTiming: (t) => {
-          llmTimings = t
-        },
+    if (limitFailure) {
+      text = resolveSimpleFallbackReply(config)
+      usedFallbackReply = true
+      await logAndAlertFailure({
+        errorType: limitFailure.errorType,
+        reason: limitFailure.reason,
+        attemptCount: limitFailure.attempts,
+        fallbackSent: true,
+        provider: config.provider,
+        model: config.model,
       })
-      text = flowResult.text
-      handoff = flowResult.handoff
-      usage = flowResult.usage ?? null
-      pendingFlowPersist = flowResult.pendingPersist
-    } catch (flowErr) {
-      console.warn(
-        '[ai auto-reply] Conversation flow manager error, falling back to standard generation:',
-        flowErr,
-      )
-      const fallbackPromptStart = performance.now()
-      const systemPrompt = buildSystemPrompt({
-        userPrompt: config.systemPrompt,
-        mode: 'auto_reply',
-        knowledge,
-      })
-      const fallbackPromptMs = performance.now() - fallbackPromptStart
-      const fallbackLlmStart = performance.now()
-      const gen = await generateReply({
-        config,
-        systemPrompt,
-        messages,
-        maxTokens: maxOutputTokens,
-      })
-      llmTimings = {
-        promptBuildMs: Math.round(fallbackPromptMs),
-        llmMs: Math.round(performance.now() - fallbackLlmStart),
-        promptChars: systemPrompt.length,
+    } else {
+      // Ground the reply in the account's knowledge base if not prefetched
+      const tKnowledgeStart = performance.now()
+      const knowledge =
+        prefetchedKnowledge !== null
+          ? prefetchedKnowledge
+          : await retrieveKnowledge(db, accountId, config, latestUserMessage(messages))
+      tKnowledge =
+        prefetchedKnowledge !== null ? 0 : performance.now() - tKnowledgeStart
+
+      const tGenStart = performance.now()
+      try {
+        const flowResult = await processConversationFlow({
+          db,
+          accountId,
+          conversationId,
+          contactId,
+          messages,
+          config,
+          contactName: contactRow?.name || null,
+          contactPhone: contactRow?.phone || null,
+          preloadedQualification,
+          knowledge,
+          deferPersist: true,
+          maxTokens: maxOutputTokens,
+          onLlmTiming: (t) => {
+            llmTimings = t
+          },
+        })
+        text = flowResult.text
+        handoff = flowResult.handoff
+        usage = flowResult.usage ?? null
+        pendingFlowPersist = flowResult.pendingPersist
+      } catch (flowErr) {
+        const firstErrType = classifyAiErrorType(flowErr)
+        console.warn(
+          `[ai auto-reply] AI attempt 1 failed (${firstErrType}), retrying once: ${sanitizeAlertText(flowErr)}`,
+        )
+        await sleepMs(retryDelayMs)
+
+        try {
+          const fallbackPromptStart = performance.now()
+          const systemPrompt = buildSystemPrompt({
+            userPrompt: config.systemPrompt,
+            mode: 'auto_reply',
+            knowledge,
+          })
+          const fallbackPromptMs = performance.now() - fallbackPromptStart
+          const fallbackLlmStart = performance.now()
+          const gen = await generateReply({
+            config,
+            systemPrompt,
+            messages,
+            maxTokens: maxOutputTokens,
+          })
+          llmTimings = {
+            promptBuildMs: Math.round(fallbackPromptMs),
+            llmMs: Math.round(performance.now() - fallbackLlmStart),
+            promptChars: systemPrompt.length,
+          }
+          text = gen.text
+          handoff = gen.handoff
+          usage = gen.usage
+        } catch (retryErr) {
+          const retryErrType = classifyAiErrorType(retryErr)
+          const safeReason =
+            sanitizeAlertText(retryErr) ||
+            sanitizeAlertText(flowErr) ||
+            'AI reply generation failed'
+          console.error(
+            `[ai auto-reply] AI retry failed (${retryErrType}); sending fallback reply: ${safeReason}`,
+          )
+          text = resolveSimpleFallbackReply(config)
+          usedFallbackReply = true
+          await logAndAlertFailure({
+            errorType: retryErrType,
+            reason: safeReason,
+            attemptCount: 2,
+            fallbackSent: true,
+            provider: config.provider,
+            model: config.model,
+          })
+        }
       }
-      text = gen.text
-      handoff = gen.handoff
-      usage = gen.usage
+      tGen = performance.now() - tGenStart
+
+      if (!handoff && !text.trim()) {
+        text = resolveSimpleFallbackReply(config)
+        usedFallbackReply = true
+        await logAndAlertFailure({
+          errorType: 'empty_ai_response',
+          reason: 'AI returned an empty reply without handoff',
+          attemptCount: 2,
+          fallbackSent: true,
+          provider: config.provider,
+          model: config.model,
+        })
+      }
     }
-    const tGen = performance.now() - tGenStart
 
     // Record token spend asynchronously and ensure after() drains it cleanly
     const usageLogPromise = logAiUsage(db, {
@@ -508,26 +762,19 @@ export async function dispatchInboundToAiReply(
             preloadedContact: contactRow,
             conversationVerified: Boolean(preloadedConversation),
             preloadedCredentials: preloadedCredentials ?? undefined,
+            repliedToWamid: inboundMessageId,
           })
         } catch (sendErr) {
-          console.warn('[ai auto-reply] failed to send handoff message:', sendErr)
+          console.warn('[ai auto-reply] failed to send handoff message:', sanitizeAlertText(sendErr))
+          await logAndAlertFailure({
+            errorType: 'outbound_send_failed',
+            reason: `Handoff message send failed: ${sanitizeAlertText(sendErr)}`,
+            provider: config.provider,
+            model: config.model,
+          })
         }
       }
       return
-    }
-
-    // Loop protection 2: Repeated identical consecutive response check
-    if (text && lastBotMsg?.content_text) {
-      const cleanNew = text.trim().toLowerCase()
-      const cleanLast = lastBotMsg.content_text.trim().toLowerCase()
-      if (cleanNew.length > 0 && cleanNew === cleanLast) {
-        if (cycleResetPromise) await cycleResetPromise
-        if (pendingFlowPersist) await pendingFlowPersist
-        console.warn(
-          `[ai auto-reply] skipping: generated reply is identical to previous bot message in conversation ${conversationId}`,
-        )
-        return
-      }
     }
 
     // Ensure any 24h cycle reset finished before claiming an atomic reply slot
@@ -543,34 +790,56 @@ export async function dispatchInboundToAiReply(
       },
     )
     if (claimErr) {
-      console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+      console.error('[ai auto-reply] claim_ai_reply_slot failed:', sanitizeAlertText(claimErr))
+      await logAndAlertFailure({
+        errorType: 'claim_reply_slot_error',
+        reason: sanitizeAlertText(claimErr) || 'claim_ai_reply_slot RPC failed',
+        provider: config.provider,
+        model: config.model,
+      })
       return
     }
     if (claimed !== true) {
       console.warn(`[ai auto-reply] skipping: lost cap race for conversation ${conversationId}`)
+      await logSkip('cap_race_lost', 'Lost concurrent claim_ai_reply_slot race', {
+        provider: config.provider,
+        model: config.model,
+      })
       return
     }
 
-    console.info(`[ai auto-reply] sending generated reply (${text.length} chars) to conversation ${conversationId}`)
+    console.info(`[ai auto-reply] sending ${usedFallbackReply ? 'fallback' : 'generated'} reply (${text.length} chars) to conversation ${conversationId}`)
     const tOutboundStart = performance.now()
     let whatsappApiMs = 0
-    await Promise.all([
-      engineSendText({
-        accountId,
-        userId: senderUserId,
-        conversationId,
-        contactId,
-        text,
-        aiGenerated: true,
-        preloadedContact: contactRow,
-        conversationVerified: Boolean(preloadedConversation),
-        preloadedCredentials: preloadedCredentials ?? undefined,
-        onMetaAck: (metaMs) => {
-          whatsappApiMs = metaMs
-        },
-      }),
-      pendingFlowPersist ?? Promise.resolve(),
-    ])
+    try {
+      await Promise.all([
+        engineSendText({
+          accountId,
+          userId: senderUserId,
+          conversationId,
+          contactId,
+          text,
+          aiGenerated: !usedFallbackReply,
+          preloadedContact: contactRow,
+          conversationVerified: Boolean(preloadedConversation),
+          preloadedCredentials: preloadedCredentials ?? undefined,
+          repliedToWamid: inboundMessageId,
+          onMetaAck: (metaMs) => {
+            whatsappApiMs = metaMs
+          },
+        }),
+        pendingFlowPersist ?? Promise.resolve(),
+      ])
+    } catch (sendErr) {
+      const sanitizedSendErr = sanitizeAlertText(sendErr) || 'Outbound WhatsApp send failed'
+      await logAndAlertFailure({
+        errorType: 'outbound_send_failed',
+        reason: sanitizedSendErr,
+        provider: config.provider,
+        model: config.model,
+      })
+      throw new Error(sanitizedSendErr)
+    }
     const tOutbound = performance.now() - tOutboundStart
     const totalDispatchMs = Math.round(performance.now() - tStart)
     const e2eFromWebhookMs =
@@ -603,7 +872,12 @@ export async function dispatchInboundToAiReply(
       })}`,
     )
   } catch (err) {
-    console.error('[ai auto-reply] dispatch failed:', err)
+    const safeErr = new Error(sanitizeAlertText(err) || 'Auto-reply dispatch failed')
+    console.error('[ai auto-reply] dispatch failed:', safeErr)
+  } finally {
+    if (wamidLockKey) {
+      inFlightInboundWamids.delete(wamidLockKey)
+    }
   }
 }
 
@@ -627,6 +901,6 @@ async function showTypingIndicator(
       messageId: inboundMessageId,
     })
   } catch (err) {
-    console.warn('[ai auto-reply] typing indicator failed (continuing):', err)
+    console.warn('[ai auto-reply] typing indicator failed (continuing):', new Error(sanitizeAlertText(err)))
   }
 }

@@ -677,6 +677,29 @@ function recipientFields(to: string): Record<string, unknown> {
     : { recipient_type: 'individual', to }
 }
 
+/**
+ * Extract and validate Meta's confirmed message ID (`messages[0].id`).
+ * Rejects HTTP 200 error envelopes or empty IDs so callers never record a
+ * failed/unconfirmed send as `status = 'sent'`.
+ */
+function extractMetaMessageId(data: unknown): string {
+  const payload = data as
+    | { error?: { message?: string; code?: number }; messages?: Array<{ id?: unknown }> }
+    | null
+    | undefined
+  if (payload?.error) {
+    throw new MetaApiError(
+      payload.error.message || 'Meta API returned an error payload',
+      { code: payload.error.code ?? null, httpStatus: 200 },
+    )
+  }
+  const id = payload?.messages?.[0]?.id
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new Error('WhatsApp API did not return a valid message confirmation ID')
+  }
+  return id.trim()
+}
+
 export interface SendTextMessageArgs {
   phoneNumberId: string
   accessToken: string
@@ -718,7 +741,7 @@ export async function sendTextMessage(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 export type MediaKind = 'image' | 'video' | 'document' | 'audio'
@@ -784,7 +807,7 @@ export async function sendMediaMessage(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 import type { MessageTemplate } from '@/types'
@@ -909,7 +932,7 @@ export async function sendTemplateMessage(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 // ============================================================
@@ -1168,7 +1191,7 @@ export async function sendReactionMessage(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 // ============================================================
@@ -1348,7 +1371,7 @@ export async function sendInteractiveButtons(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 export interface InteractiveListRow {
@@ -1480,7 +1503,7 @@ export async function sendInteractiveList(
     await throwMetaError(response, `Meta API error: ${response.status}`)
   }
   const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return { messageId: extractMetaMessageId(data) }
 }
 
 function validateInteractiveBody(bodyText: string): void {
